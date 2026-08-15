@@ -119,3 +119,19 @@ jobs:
           done < <(find "$RUNNER_TEMP/digests" -type f -printf '%f\n' | sort)
 
           docker buildx imagetools create "${tag_args[@]}" "${digest_args[@]}"
+
+      - name: Set package visibility to public
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ needs.meta.outputs.image-name }}
+        run: |
+          sleep 5
+          OWNER=$(echo "$IMAGE_NAME" | cut -d/ -f2)
+          PACKAGE=$(echo "$IMAGE_NAME" | cut -d/ -f3)
+          RESP=$(curl -s -X PATCH \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/users/${OWNER}/packages/container/${PACKAGE} \
+            -d '{"visibility":"public"}')
+          echo "Patch response: $RESP"
