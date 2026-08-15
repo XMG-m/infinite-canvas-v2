@@ -52,9 +52,12 @@ docker logs -f infinite-canvas
 
 ### 方式 C：拉取远程镜像
 
-如果你已经把镜像推到 Docker Hub / 阿里云镜像仓库：
+如果你已经把镜像推到 ghcr.io / Docker Hub / 阿里云镜像仓库：
 
 ```bash
+# GitHub Container Registry（自动构建，⭐推荐）
+docker pull ghcr.io/xmg-m/infinite-canvas-v2:latest
+
 # 阿里云个人镜像示例
 docker pull registry.cn-hangzhou.aliyuncs.com/<你的命名空间>/infinite-canvas-v2:latest
 
@@ -69,6 +72,8 @@ docker run -d --name infinite-canvas \
     -v $(pwd)/assets:/app/assets \
     <镜像名>:latest
 ```
+
+> **飞牛 Container Station 拉取 ghcr.io**：在 Container Station → 镜像 → 拉取 → 镜像名称填 `ghcr.io/xmg-m/infinite-canvas-v2:latest` 即可（无需认证）。
 
 ---
 
