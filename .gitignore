@@ -26,6 +26,7 @@ get-pip.py
 *.md
 !README.md
 !README_DOCKER.md
+!README_PACKAGE.md
 
 # License
 LICENSE
