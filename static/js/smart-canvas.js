@@ -1,5 +1,7 @@
 const params = new URLSearchParams(location.search);
 const canvasId = params.get('id') || '';
+const sourceProjectId = params.get('project') || '';
+const CANVAS_LIST_PROJECT_KEY = 'canvasListCurrentProjectId';
 const shell = document.getElementById('shell');
 const world = document.getElementById('world');
 const composer = document.getElementById('composer');
@@ -14,9 +16,19 @@ const cascadeRunBtn = document.getElementById('cascadeRunBtn');
 const fileInput = document.getElementById('fileInput');
 const apiKindToggle = document.getElementById('apiKindToggle');
 const inputThumbsRow = document.getElementById('inputThumbsRow');
+const SMART_UPLOAD_MAX = 20;
+const SMART_REFERENCE_IMAGE_MAX = 20;
+// Keep these limits aligned with ComfyUI's MiniMaxH3ReferenceToVideo schema.
+const SMART_MINIMAX_REF_IMAGE_MAX = 9;
+const SMART_MINIMAX_REF_VIDEO_MAX = 3;
+const SMART_MINIMAX_REF_AUDIO_MAX = 3;
+const SMART_MINIMAX_DEFAULT_ENGINE = 'comfyui';
+const SMART_MINIMAX_RUNNINGHUB_WORKFLOW_ID = '2084608321469898754';
+const SMART_MINIMAX_RUNNINGHUB_WORKFLOW_TITLE = 'Minimax-多参视频生成';
 const inputPromptPreview = document.getElementById('inputPromptPreview');
 const minimap = document.getElementById('minimap');
 const minimapContent = document.getElementById('minimapContent');
+const smartArrangeBtn = document.getElementById('smartArrangeBtn');
 const imageEditModal = document.getElementById('imageEditModal');
 const smartLogModal = document.getElementById('smartLogModal');
 const smartLogList = document.getElementById('smartLogList');
@@ -76,13 +88,17 @@ let isRKeyDown = false;
 let selectionJustFinished = false;
 let resizeState = null;
 let llmInstructionResizeState = null;
+let promptSplitResizeState = null;
 let thumbDragState = null;
 let uploadTargetId = '';
 let pendingGroupUploadPoint = null;
 let mentionRange = null;
+let mentionAnchorEl = null;
+let mentionInsertMode = 'token';
 let panState = null;
 let didPan = false;
 let portDragState = null;
+let connectionEraseState = null;
 let saveTimer = null;
 let apiProviders = [];
 let comfyWorkflows = [];
@@ -117,6 +133,7 @@ let promptTemplateEditing = false;
 let promptTemplateGroupEditMode = false;
 let promptPresetDeleteArmed = false;
 let createMenuPoint = {x:0, y:0};
+let createMenuGroupId = '';
 let nodeClipboard = null;
 let imageClickTimer = null;
 let suppressImageClickUntil = 0;
@@ -215,8 +232,11 @@ function performUndo(){
 let comfyWorkflowCache = {};
 let cropState = null;
 let cropDrag = null;
+let cropAspectPreset = 'free';
+let cropAspectRatio = null;
 let imageEditMode = 'crop';
 let imageEditModeTouched = false;
+let imageResizeScale = 0.5;
 let editDrawState = null;
 let editTextItems = [];
 let editTextSelectedId = '';
@@ -239,6 +259,8 @@ let gridJoinDrag = null;
 let gridJoinImageCache = new Map();
 let gridJoinUserMoved = false;
 let gridJoinOutputSize = 2048;
+// 非空时表示当前宫格拼接的数据源是整个分组（聚合组内所有图片成员），而不是单个节点。
+let gridJoinGroupId = '';
 let imageEditZoom = 1.0;
 let imageEditBaseW = 0;
 let imageEditBaseH = 0;
@@ -290,7 +312,7 @@ let settings = {
     provider_id:'',
     model:'',
     ratio:'square',
-    resolution:'auto',
+    resolution:'4k',
     customRatio:'',
     customRatioWidth:'',
     customRatioHeight:'',
@@ -340,6 +362,7 @@ let settings = {
     enhanceUpscaleRes:2048,
     editUpscale:false,
     editUpscaleRes:2048,
+    jimengUpscaleRes:'2k',
     promptH:124
 };
 const MS_GEN_MODELS = {
@@ -350,20 +373,92 @@ const MS_GEN_MODELS = {
 };
 const SIZE_MAP = {
     square: {'1k':'1024x1024','2k':'2048x2048','4k':'4096x4096'},
-    landscape: {'1k':'1536x1024','2k':'2048x1360','4k':'3520x2336'},
-    portrait: {'1k':'1024x1536','2k':'1360x2048','4k':'2336x3520'},
-    landscape43: {'1k':'1024x768','2k':'2048x1536','4k':'3312x2480'},
-    portrait43: {'1k':'768x1024','2k':'1536x2048','4k':'2480x3312'},
-    wide: {'1k':'1536x864','2k':'2048x1152','4k':'3840x2160'},
-    story: {'1k':'864x1536','2k':'1152x2048','4k':'2160x3840'},
-    ultrawide: {'1k':'1536x656','2k':'2048x880','4k':'3840x1648'},
-    ultratall: {'1k':'656x1536','2k':'880x2048','4k':'1648x3840'}
+    portrait: {'1k':'1024x1536','2k':'1360x2048','4k':'2352x3520'},
+    portrait43: {'1k':'1008x1344','2k':'1536x2048','4k':'2448x3264'},
+    landscape43: {'1k':'1344x1008','2k':'2048x1536','4k':'3264x2448'},
+    landscape: {'1k':'1536x1024','2k':'2048x1360','4k':'3520x2352'},
+    story: {'1k':'720x1280','2k':'1152x2048','4k':'2160x3840'},
+    wide: {'1k':'1280x720','2k':'2048x1152','4k':'3840x2160'},
+    ultrawide: {'1k':'1280x544','2k':'2048x880','4k':'3840x1648'},
+    ultratall: {'1k':'544x1280','2k':'880x2048','4k':'1648x3840'}
 };
-const RES_LONG_SIDE = { '1k':1024, '2k':2048, '4k':3840 };
-const RES_PIXEL_LIMIT = { '1k':2359296, '2k':4194304, '4k':8294400 };
+const API_RATIO_VALUES = {
+    square:'1:1',
+    portrait:'2:3',
+    landscape:'3:2',
+    portrait43:'3:4',
+    landscape43:'4:3',
+    story:'9:16',
+    wide:'16:9',
+    ultrawide:'21:9',
+    ultratall:'9:21'
+};
+const RES_LONG_SIDE = { '1k':1536, '2k':2048, '4k':3840 };
+const RES_PIXEL_LIMIT = { '1k':1572864, '2k':4194304, '4k':8294400 };
 function tr(key){ return window.StudioI18n?.t ? window.StudioI18n.t(key) : key; }
 function trf(key, values={}){
     return Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), tr(key));
+}
+function copyTextWithCopyEvent(value){
+    let handled = false;
+    const onCopy = event => {
+        event.preventDefault();
+        event.clipboardData?.setData('text/plain', value);
+        handled = true;
+    };
+    document.addEventListener('copy', onCopy);
+    try {
+        return document.execCommand('copy') && handled;
+    } catch(_) {
+        return false;
+    } finally {
+        document.removeEventListener('copy', onCopy);
+    }
+}
+function copyTextWithTextarea(value){
+    let ta = null;
+    try {
+        ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.top = '0';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus({preventScroll:true});
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        return document.execCommand('copy');
+    } catch(_) {
+        return false;
+    } finally {
+        ta?.remove();
+    }
+}
+async function clipboardMatchesText(value){
+    try {
+        if(navigator.clipboard?.readText && window.isSecureContext){
+            return (await navigator.clipboard.readText()) === value;
+        }
+    } catch(_) {}
+    return null;
+}
+async function copyTextToClipboard(text){
+    const value = String(text || '');
+    if(!value) return false;
+    if(copyTextWithCopyEvent(value) || copyTextWithTextarea(value)){
+        const verified = await clipboardMatchesText(value);
+        return verified !== false;
+    }
+    try {
+        if(navigator.clipboard?.writeText && window.isSecureContext !== false){
+            await navigator.clipboard.writeText(value);
+            const verified = await clipboardMatchesText(value);
+            return verified !== false;
+        }
+    } catch(_) {}
+    return false;
 }
 function refreshIcons(){ if(window.lucide) lucide.createIcons(); }
 function uid(prefix){ return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`; }
@@ -422,6 +517,11 @@ function smartVideoPlayerHtml(url, attrs=''){
     const safe = escapeHtml(displayMediaUrl({url:original}));
     return `<video src="${safe}" data-url="${escapeAttr(original)}" data-inline-video-active="1" controls autoplay playsinline preload="metadata" disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"${attrs ? ` ${attrs}` : ''}></video>`;
 }
+function smartMinimaxVideoPlayerHtml(url){
+    const original = smartOriginalMediaUrl(url);
+    const src = displayMediaUrl({url:original});
+    return `<video src="${escapeHtml(src)}" data-url="${escapeAttr(original)}" data-minimax-player="1" controls preload="metadata" playsinline disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"></video>`;
+}
 function smartActivateVideoPreview(target){
     const root = target?.closest?.('.media-video-card,.video-thumb,.image-wrap,.thumb-item') || target?.parentElement || null;
     const img = target?.matches?.('img[data-preview-kind="video"]') ? target : root?.querySelector?.('img[data-preview-kind="video"]');
@@ -478,6 +578,106 @@ function bindSmartPreviewImageFallbacks(root=document){
         });
     });
 }
+const SMART_SELECTED_HIGH_RES_DELAY = 320;
+const SMART_HIGH_RES_ZOOM_THRESHOLD = 0.86;
+let smartSelectedHighResTimer = 0;
+let smartSelectedHighResSeq = 0;
+let smartSelectedHighResNodeIds = new Set();
+let smartImageResolutionSyncTimer = 0;
+const smartSelectedHighResLoaded = new Set();
+const smartSelectedHighResLoading = new Map();
+function smartImageEditorIsOpen(){
+    return Boolean(imageEditModal?.classList?.contains('open'));
+}
+function preloadSmartSelectedHighRes(src){
+    if(!src || smartSelectedHighResLoaded.has(src)) return Promise.resolve(true);
+    if(smartSelectedHighResLoading.has(src)) return smartSelectedHighResLoading.get(src);
+    const task = new Promise(resolve => {
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = async () => {
+            try { if(img.decode) await img.decode(); } catch(e) {}
+            smartSelectedHighResLoaded.add(src);
+            resolve(true);
+        };
+        img.onerror = () => resolve(false);
+        img.src = src;
+    }).finally(() => smartSelectedHighResLoading.delete(src));
+    smartSelectedHighResLoading.set(src, task);
+    return task;
+}
+function smartNodeElementsByIds(ids){
+    const wanted = ids instanceof Set ? ids : new Set(ids || []);
+    const elements = [];
+    if(!wanted.size) return elements;
+    world.querySelectorAll?.('.image-node').forEach(el => {
+        const id = el.dataset?.id || '';
+        if(wanted.has(id)) elements.push(el);
+    });
+    return elements;
+}
+function smartNodeElementsForHighResSync(root){
+    if(root && root !== world) return [root];
+    return [world];
+}
+function smartViewportWantsHighRes(){
+    return Number(viewport?.scale || 1) >= SMART_HIGH_RES_ZOOM_THRESHOLD;
+}
+function smartImageNearViewport(img){
+    if(!img?.isConnected || !shell) return false;
+    const shellRect = shell.getBoundingClientRect();
+    const rect = img.getBoundingClientRect();
+    const margin = 220;
+    return rect.right >= shellRect.left - margin && rect.left <= shellRect.right + margin
+        && rect.bottom >= shellRect.top - margin && rect.top <= shellRect.bottom + margin;
+}
+function syncSmartSelectedImageResolution(root=null){
+    const selectedImages = [];
+    const wantHighRes = smartViewportWantsHighRes();
+    smartNodeElementsForHighResSync(root).forEach(scope => {
+        scope.querySelectorAll?.('img[data-preview-src][data-original-src]').forEach(img => {
+            if(img.dataset.previewKind === 'video') return;
+            const preview = img.dataset.previewSrc || '';
+            const original = img.dataset.originalSrc || '';
+            if(!wantHighRes || !smartImageNearViewport(img)){
+                delete img.dataset.selectedHighResTarget;
+                if(preview && img.getAttribute('src') !== preview) img.src = preview;
+                return;
+            }
+            const target = displayMediaUrl({url:smartOriginalMediaUrl(original)});
+            if(!target) return;
+            img.dataset.selectedHighResTarget = target;
+            if(smartSelectedHighResLoaded.has(target)){
+                if(img.getAttribute('src') !== target) img.src = target;
+                return;
+            }
+            if(preview && img.getAttribute('src') !== preview) img.src = preview;
+            selectedImages.push({img, target});
+        });
+    });
+    if(smartSelectedHighResTimer) clearTimeout(smartSelectedHighResTimer);
+    const seq = ++smartSelectedHighResSeq;
+    smartSelectedHighResNodeIds = new Set(selectedNodeIds());
+    if(!selectedImages.length || smartImageEditorIsOpen()) return;
+    smartSelectedHighResTimer = setTimeout(async () => {
+        smartSelectedHighResTimer = 0;
+        if(seq !== smartSelectedHighResSeq || smartImageEditorIsOpen()) return;
+        await Promise.all(selectedImages.map(item => preloadSmartSelectedHighRes(item.target)));
+        if(seq !== smartSelectedHighResSeq || smartImageEditorIsOpen()) return;
+        selectedImages.forEach(({img, target}) => {
+            if(!img.isConnected || img.dataset.selectedHighResTarget !== target) return;
+            if(!smartViewportWantsHighRes() || !smartImageNearViewport(img)) return;
+            if(smartSelectedHighResLoaded.has(target) && img.getAttribute('src') !== target) img.src = target;
+        });
+    }, SMART_SELECTED_HIGH_RES_DELAY);
+}
+function scheduleSmartImageResolutionSync(root=world, delay=120){
+    if(smartImageResolutionSyncTimer) clearTimeout(smartImageResolutionSyncTimer);
+    smartImageResolutionSyncTimer = setTimeout(() => {
+        smartImageResolutionSyncTimer = 0;
+        syncSmartSelectedImageResolution(root);
+    }, Math.max(0, Number(delay) || 0));
+}
 function cloneSmartSettings(source=settings){
     try {
         return JSON.parse(JSON.stringify(source || {}));
@@ -501,6 +701,16 @@ function normalizeSmartVideoModeSettings(target, preferMultimodal=false){
 function isApiLikeEngine(engine){
     return ['api', 'volcengine'].includes(String(engine || '').toLowerCase());
 }
+function smartLoopRoundSettings(runSettings, ctx=smartLoopContext){
+    const next = {...(runSettings || {})};
+    const imageCountEngine = isApiLikeEngine(next.engine)
+        ? next.apiKind !== 'video'
+        : next.engine === 'modelscope';
+    if(ctx?.nodeId && imageCountEngine){
+        next.count = 1;
+    }
+    return next;
+}
 function isGptImageAutoSizeModel(model){
     const raw = String(model || '').trim().toLowerCase();
     const normalized = raw.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
@@ -514,7 +724,7 @@ function isGptImageAutoSizeModel(model){
         || compact.endsWith('gptimage2');
 }
 function defaultSmartApiResolution(model){
-    return isGptImageAutoSizeModel(model) ? 'auto' : '1k';
+    return isGptImageAutoSizeModel(model) ? '4k' : '1k';
 }
 function mediaItemForStorage(item){
     if(!item || typeof item !== 'object') return item;
@@ -529,9 +739,12 @@ function mediaItemForStorage(item){
 function canvasForStorage(){
     const clean = JSON.parse(JSON.stringify(canvas || {}));
     clean.settings = settingsForStorage(canvasDefaultSmartSettings || initialSmartSettings);
+    // 日志预览的临时节点（编辑器打开期间临时塞进 nodes）绝不能被持久化，否则刷新后会留下幽灵节点。
+    if(Array.isArray(clean.nodes)) clean.nodes = clean.nodes.filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID);
     (clean.nodes || []).forEach(node => {
         if(Array.isArray(node.images)) node.images = node.images.map(mediaItemForStorage);
         if(node.runSettings) node.runSettings = settingsForStorage(node.runSettings);
+        if(node.type === 'smart-minimax') node.timelinePlaying = false;
     });
     return clean;
 }
@@ -585,16 +798,28 @@ function smartWorkflowFilename(ext='json'){
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
     return `${safe}-workflow-${stamp}.${ext}`;
 }
+function clearSmartNodeTransientRunState(node, options={}){
+    if(!node) return node;
+    node.running = false;
+    node.pending = 0;
+    node.queued = false;
+    delete node.jimengPending;
+    delete node.pendingTasks;
+    delete node._runMetaTargetId;
+    if(options.clearRunHistory){
+        delete node.runStartedAt;
+        delete node.runFinishedAt;
+        delete node.runElapsedMs;
+        delete node.runTimerHidden;
+    }
+    return node;
+}
 function serializableSmartNode(node){
     const base = JSON.parse(JSON.stringify(node || {}));
     const copy = normalizeLegacySmartNode(base) || {};
     if(Array.isArray(copy.images)) copy.images = copy.images.map(img => mediaItemForStorage(stripImageGenerationMeta(img))).filter(Boolean);
     if(copy.runSettings) copy.runSettings = settingsForStorage(copy.runSettings);
-    copy.running = false;
-    copy.pending = 0;
-    copy.queued = false;
-    copy.jimengPending = null;
-    delete copy.pendingTasks;
+    clearSmartNodeTransientRunState(copy);
     delete copy._dom;
     return copy;
 }
@@ -802,6 +1027,12 @@ function clearVolcengineSelectionOutsideVolcengine(target=settings){
 function isSmartImageNode(node){
     return Boolean(node && (node.type === 'smart-image' || !node.type));
 }
+function isSmartGroupNode(node){
+    return Boolean(node && node.type === 'smart-group');
+}
+function isSmartRunnableNode(node){
+    return Boolean(isSmartImageNode(node) || isSmartGroupNode(node) || node?.type === 'smart-minimax');
+}
 function isHistoryGroupNode(node){
     return Boolean(isSmartImageNode(node) && (node.isHistoryGroup || node.historyFor));
 }
@@ -943,13 +1174,13 @@ function activeSettingsSubject(){
     const active = activeComposerSubject?.id
         ? (nodes.find(n => n.id === activeComposerSubject.id) || activeComposerSubject)
         : selectedNode();
-    return isSmartImageNode(active) ? active : null;
+    return isSmartRunnableNode(active) ? active : null;
 }
 function activeComposerNode(){
     if(!lastComposerNodeId) return null;
     const id = String(lastComposerNodeId).split(':')[0] || '';
     const node = nodes.find(n => n.id === id);
-    return isSmartImageNode(node) ? node : null;
+    return isSmartRunnableNode(node) ? node : null;
 }
 function persistActiveSmartSettings(){
     if(!composer?.classList?.contains('open')) return;
@@ -958,7 +1189,19 @@ function persistActiveSmartSettings(){
     subject.runSettings = settingsForStorage(settings);
     rememberRecentSmartSettings(settings, subject);
 }
-function backToCanvasList(){ savePromptDraftForCurrent(); window.location.href = '/static/canvas.html?v=2026.05.22.1'; }
+function rememberCanvasListProject(projectId){
+    const pid = projectId || 'default';
+    try { localStorage.setItem(CANVAS_LIST_PROJECT_KEY, pid); } catch(e){}
+    return pid;
+}
+function canvasListUrlForProject(projectId){
+    const pid = rememberCanvasListProject(projectId);
+    return `/static/canvas-list.html?project=${encodeURIComponent(pid)}`;
+}
+function backToCanvasList(){
+    savePromptDraftForCurrent();
+    window.location.href = canvasListUrlForProject(canvas?.project || sourceProjectId || 'default');
+}
 function promptPlainText(){
     return originalPromptTextFromParts(collectPromptParts());
 }
@@ -998,6 +1241,37 @@ function toast(text){
     clearTimeout(toast._timer);
     toast._timer = setTimeout(() => el.classList.remove('show'), 1800);
 }
+let generationCompleteSoundAt = 0;
+function playGenerationCompleteSound(){
+    const now = Date.now();
+    if(now - generationCompleteSoundAt < 1200) return;
+    generationCompleteSoundAt = now;
+    try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if(!AudioCtx) return;
+        const ctx = playGenerationCompleteSound._ctx || (playGenerationCompleteSound._ctx = new AudioCtx());
+        const play = () => {
+            const start = ctx.currentTime + 0.015;
+            [
+                {freq:660, at:0, duration:0.12},
+                {freq:880, at:0.12, duration:0.16}
+            ].forEach(tone => {
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(tone.freq, start + tone.at);
+                gain.gain.setValueAtTime(0.0001, start + tone.at);
+                gain.gain.exponentialRampToValueAtTime(0.075, start + tone.at + 0.018);
+                gain.gain.exponentialRampToValueAtTime(0.0001, start + tone.at + tone.duration);
+                osc.connect(gain).connect(ctx.destination);
+                osc.start(start + tone.at);
+                osc.stop(start + tone.at + tone.duration + 0.02);
+            });
+        };
+        if(ctx.state === 'suspended') ctx.resume().then(play).catch(() => {});
+        else play();
+    } catch(e) {}
+}
 function selectedNode(){ return nodes.find(n => n.id === selectedId) || null; }
 function clearSelection(){
     savePromptDraftForCurrent();
@@ -1011,17 +1285,30 @@ function clearImageClickTimer(){
         imageClickTimer = null;
     }
 }
+let smartSelectionUiNodeIds = new Set();
+let smartSelectionUiImage = {nodeId:'', index:-1};
 function syncSelectionUi(){
-    world.classList.toggle('smart-multi-selected', selectedNodeIds().length > 1);
-    world.querySelectorAll('.image-node').forEach(el => {
+    const ids = selectedNodeIds();
+    const nextIds = new Set(ids);
+    const touchedIds = new Set([...smartSelectionUiNodeIds, ...nextIds]);
+    if(smartSelectionUiImage.nodeId) touchedIds.add(smartSelectionUiImage.nodeId);
+    if(selectedImage.nodeId) touchedIds.add(selectedImage.nodeId);
+    world.classList.toggle('smart-multi-selected', ids.length > 1);
+    smartArrangeBtn?.classList.toggle('visible', ids.length > 0);
+    smartNodeElementsByIds(touchedIds).forEach(el => {
         const id = el.dataset.id || '';
         el.classList.toggle('selected', isNodeSelected(id));
         el.querySelectorAll('.thumb-item,.image-wrap').forEach(item => {
-            const index = Number(item.dataset.imageIndex || 0);
-            item.classList.toggle('image-selected', selectedImage.nodeId === id && selectedImage.index === index);
+            const targetNodeId = item.dataset.refNodeId || id;
+            const index = Number(item.dataset.refImageIndex ?? item.dataset.imageIndex ?? 0);
+            item.classList.toggle('image-selected', selectedImage.nodeId === targetNodeId && selectedImage.index === index);
         });
     });
+    smartSelectionUiNodeIds = nextIds;
+    smartSelectionUiImage = {nodeId:selectedImage.nodeId || '', index:Number(selectedImage.index ?? -1)};
+    syncSmartSelectedImageResolution(world);
     syncRunButtonState();
+    scheduleConnectionLayerRefresh();
 }
 function isNodeSelected(id){
     return selectedId === id || selectedIds.includes(id);
@@ -1049,8 +1336,18 @@ const ZOOM_PREVIEW_NODE_DEFAULT_SCALE = 1;
 const ZOOM_PREVIEW_NODE_MAX_SCALE = 1.15;
 const MEDIA_GROUP_THUMB_BASE = 224;
 const MEDIA_GROUP_MAX_VISIBLE_ROWS = 3;
+// 智能分组卡片内的图片网格：超过这么多排就出现纵向滚动（区别于多图节点的 3 排）。
+const SMART_GROUP_MAX_VISIBLE_ROWS = 4;
 const EMPTY_UPLOAD_NODE_WIDTH = 316;
 const EMPTY_UPLOAD_NODE_HEIGHT = 194;
+const SMART_GROUP_DEFAULT_WIDTH = 340;
+const SMART_GROUP_DEFAULT_HEIGHT = 286;
+const SMART_GROUP_LEGACY_HEIGHT = 220;
+// 分组可缩小到的最小尺寸（缩小分组时组内图片随之等比缩小，靠这个区间产生缩放系数）。
+const SMART_GROUP_MIN_WIDTH = 150;
+const SMART_GROUP_MIN_HEIGHT = 130;
+// 组内成员（提示词/循环）的最大缩放。已移除“放大不超过原始”的限制：向外拉分组时成员随之放大。
+const SMART_GROUP_MAX_MEMBER_ZOOM = 4;
 function mediaNodeDefaultScale(node){
     if((node?.images || []).length > 1 && !Number.isFinite(Number(node?.scale))) return MEDIA_GROUP_DEFAULT_SCALE;
     return Number.isFinite(Number(node?.scale)) && Number(node.scale) > 0 ? Number(node.scale) : MEDIA_NODE_DEFAULT_SCALE;
@@ -1058,6 +1355,307 @@ function mediaNodeDefaultScale(node){
 function createImageNodeAt(point, images=[], options={}){
     const layout = imageLayout(images || [], mediaNodeDefaultScale({type:'smart-image', images:images || []}), {type:'smart-image', images:images || []});
     return createNode((point?.x || 0) - Math.round(layout.width / 2), (point?.y || 0) - Math.round(layout.height / 2), images, options);
+}
+function smartGroupLayoutSize(node){
+    const explicitW = Number(node?.w);
+    const explicitH = Number(node?.h);
+    const width = Number.isFinite(explicitW) && explicitW >= SMART_GROUP_MIN_WIDTH ? explicitW : SMART_GROUP_DEFAULT_WIDTH;
+    const height = !Number.isFinite(explicitH) || explicitH === SMART_GROUP_LEGACY_HEIGHT
+        ? SMART_GROUP_DEFAULT_HEIGHT
+        : Math.max(explicitH, SMART_GROUP_MIN_HEIGHT);
+    return {
+        width:Math.round(width),
+        height:Math.round(height)
+    };
+}
+function smartGroupMembers(node){
+    if(!isSmartGroupNode(node)) return [];
+    const ids = Array.isArray(node.items) ? node.items : [];
+    const seen = new Set([node.id]);
+    return ids.map(id => nodes.find(n => n.id === id)).filter(member => {
+        if(!member || seen.has(member.id) || isSmartGroupNode(member)) return false;
+        seen.add(member.id);
+        return true;
+    });
+}
+function smartGroupCompactMembers(node){
+    return smartGroupMembers(node).filter(member => member?.type === 'smart-prompt' || member?.type === 'smart-loop');
+}
+function isSmartGroupCompactMember(node){
+    return Boolean(node && (node.type === 'smart-prompt' || node.type === 'smart-loop') && smartGroupContainingNode(node.id));
+}
+// 分组当前缩放比例（1=原始）。分组就像“画布中的画布”：缩放分组时组内所有成员（含提示词）整体等比缩放+
+// 重排。缩放过程用每次手势开始时的快照实时计算（见 resize 处理），不存持久基准，避免移动成员后再缩放位置回退。
+// _memberZoom 仅用于：新入组的成员按它缩小，以匹配已经缩小的分组。
+function smartGroupZoom(group){
+    const z = Number(group?._memberZoom);
+    return Number.isFinite(z) && z > 0 ? z : 1;
+}
+// 让新入组的成员贴合分组当前缩放（只改尺寸、保持落点不跳动）。
+function scaleSmartGroupMemberToZoom(group, member, zoom){
+    if(!member || !(zoom > 0) || zoom === 1) return;
+    const r = nodeRect(member);
+    member.w = Math.max(40, Math.round((Number(r.width) || 0) * zoom));
+    member.h = Math.max(40, Math.round((Number(r.height) || 0) * zoom));
+    if(isSmartImageNode(member)) member.scale = 1;
+}
+// 把指向 fromId 的连线/输入引用改接到 toId（吸收图片入组后保留“来源 → 分组”的连线），并去重去自环。
+function rerouteSmartConnections(fromId, toId){
+    if(canvas){
+        canvas.connections = (canvas.connections || []).map(c => {
+            let conn = c;
+            if(c.from === fromId) conn = {...conn, from:toId};
+            if(c.to === fromId) conn = {...conn, to:toId};
+            return conn;
+        }).filter((c, i, arr) => c.from !== c.to && arr.findIndex(x => x.from === c.from && x.to === c.to && (x.kind || 'flow') === (c.kind || 'flow')) === i);
+    }
+    nodes.forEach(n => {
+        if(Array.isArray(n.inputNodeIds)) n.inputNodeIds = Array.from(new Set(n.inputNodeIds.map(id => id === fromId ? toId : id).filter(id => id !== n.id)));
+    });
+}
+// 把一张图片节点的图片吸收进分组（收进卡片内的缩略图网格），然后删除该图片节点。
+function absorbImageNodeIntoSmartGroup(group, child){
+    const add = (child.images || []).map(img => stripImageGenerationMeta({...img}));
+    if(!add.length) return false;
+    group.images = [...(group.images || []), ...add];
+    // 清掉显式尺寸，让缩略图网格按图片数自动整理排列（“放入图片自动整理”）。
+    delete group.w; delete group.h;
+    rerouteSmartConnections(child.id, group.id);
+    nodes = nodes.filter(n => n.id !== child.id);
+    nodes.forEach(g => { if(isSmartGroupNode(g) && Array.isArray(g.items)) g.items = g.items.filter(id => id !== child.id); });
+    return true;
+}
+function addNodeToSmartGroup(group, child){
+    if(!isSmartGroupNode(group) || !child || child.id === group.id) return false;
+    const items = Array.isArray(group.items) ? group.items.slice() : [];
+    const zoom = smartGroupZoom(group);
+    if(isSmartGroupNode(child)){
+        // 把一个分组拖进另一个分组：吸收它的图片到本组网格，把它的非图片成员并入本组，然后删除被拖分组本体。
+        const mergedImages = (child.images || []).map(img => stripImageGenerationMeta({...img}));
+        group.images = [...(group.images || []), ...mergedImages];
+        if(mergedImages.length){ delete group.w; delete group.h; }
+        const childMemberIds = smartGroupMembers(child)
+            .map(m => m.id)
+            .filter(id => id !== group.id && !items.includes(id));
+        group.items = [...items, ...childMemberIds];
+        childMemberIds.forEach(id => {
+            const m = nodes.find(n => n.id === id);
+            if(m) scaleSmartGroupMemberToZoom(group, m, zoom);
+        });
+        rerouteSmartConnections(child.id, group.id);
+        nodes = nodes.filter(n => n.id !== child.id);
+        nodes.forEach(g => { if(isSmartGroupNode(g) && Array.isArray(g.items)) g.items = g.items.filter(id => id !== child.id); });
+        return true;
+    }
+    // 图片节点：收进卡片内的缩略图网格（不再作为画布上的独立节点）。
+    if(isSmartImageNode(child)) return absorbImageNodeIntoSmartGroup(group, child);
+    // 提示词 / 循环：仍作为画布上的成员节点。
+    if(items.includes(child.id)) return false;
+    group.items = [...items, child.id];
+    scaleSmartGroupMemberToZoom(group, child, zoom);
+    return true;
+}
+// 找到把某个节点作为成员的智能分组（用于双击组内图片时按整组左右切换）。
+function smartGroupContainingNode(nodeId){
+    if(!nodeId) return null;
+    return nodes.find(n => isSmartGroupNode(n) && Array.isArray(n.items) && n.items.includes(nodeId)) || null;
+}
+// 节点所属的“分组作用域”ID：成员返回其分组，分组本体返回自身，否则空。
+// 用于连线合并/隐藏：同一作用域内部的连线属于分组内部关系，无需画出。
+function smartGroupScopeId(nodeId){
+    const group = smartGroupContainingNode(nodeId);
+    if(group) return group.id;
+    const node = nodes.find(n => n.id === nodeId);
+    return isSmartGroupNode(node) ? node.id : '';
+}
+// 汇总分组内所有图片成员的图片，按阅读顺序（先行后列：成员当前 y 再 x）排成一维序列。
+// 返回 [{nodeId, index, source, item}]——source 是成员节点里真实的图片对象（写回自然尺寸用），
+// item 是 imageForDisplay 后的展示对象。预览左右切换、批量下载、宫格拼接都以它为数据源。
+function smartGroupImageRefs(group){
+    if(!isSmartGroupNode(group)) return [];
+    const refs = [];
+    (group.images || []).forEach((img, index) => {
+        const item = imageForDisplay(img);
+        if(item?.url) refs.push({nodeId:group.id, index, source:img, item});
+    });
+    const members = smartGroupMembers(group)
+        .filter(isSmartImageNode)
+        .slice()
+        .sort((a, b) => {
+            const ra = nodeRect(a), rb = nodeRect(b);
+            const dy = (Number(ra.y) || 0) - (Number(rb.y) || 0);
+            if(Math.abs(dy) > 24) return dy;
+            return (Number(ra.x) || 0) - (Number(rb.x) || 0);
+        });
+    members.forEach(node => {
+        (node.images || []).forEach((img, index) => {
+            const item = imageForDisplay(img);
+            if(item?.url) refs.push({nodeId:node.id, index, source:img, item});
+        });
+    });
+    return refs;
+}
+function smartGroupThumbLayout(node){
+    const refs = smartGroupImageRefs(node).filter(ref => ref.item?.url);
+    if(!refs.length) return null;
+    const compactMembers = smartGroupCompactMembers(node);
+    const count = refs.length + compactMembers.length;
+    const items = refs.map(ref => ref.item);
+    const explicitW = Number(node?.w);
+    const explicitH = Number(node?.h);
+    const hasExplicit = Number.isFinite(explicitW) && explicitW >= SMART_GROUP_MIN_WIDTH
+        && Number.isFinite(explicitH) && explicitH >= SMART_GROUP_MIN_HEIGHT;
+    const scale = mediaNodeDefaultScale({type:'smart-image', images:items, scale:node?.scale});
+    const summarySpace = 28;
+    const outerPad = 32;
+    if(count === 1){
+        if(hasExplicit){
+            return {
+                refs,
+                compactMembers,
+                cols:1,
+                rows:1,
+                visibleRows:1,
+                width:Math.round(explicitW),
+                height:Math.round(explicitH),
+                thumb:Math.round(96 * scale),
+                single:true,
+                innerW:Math.max(24, Math.round(explicitW - outerPad)),
+                innerH:Math.max(24, Math.round(explicitH - outerPad - summarySpace))
+            };
+        }
+        const single = singleImageLayout(refs[0].item, {}, scale);
+        return {
+            refs,
+            compactMembers,
+            ...single,
+            width:Math.max(SMART_GROUP_MIN_WIDTH, Math.round(single.width + outerPad)),
+            height:Math.max(SMART_GROUP_MIN_HEIGHT, Math.round(single.height + outerPad + summarySpace)),
+            innerW:single.width,
+            innerH:single.height
+        };
+    }
+    const gap = 8;
+    const maxVisibleRows = compactMembers.length ? count : SMART_GROUP_MAX_VISIBLE_ROWS;
+    if(hasExplicit){
+        const fitted = groupImageGridLayout(count, Math.max(72, explicitW - outerPad), Math.max(56, explicitH - outerPad - summarySpace), 100000, 0, gap, maxVisibleRows);
+        return {...fitted, refs, compactMembers, width:Math.round(explicitW), height:Math.round(explicitH)};
+    }
+    const thumb = Math.round(MEDIA_GROUP_THUMB_BASE * scale);
+    const cell = thumb + gap;
+    const cols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(count))));
+    const rows = Math.ceil(count / cols);
+    const visibleRows = Math.min(maxVisibleRows, rows);
+    const gridW = cols * thumb + (cols - 1) * gap;
+    const gridH = visibleRows * cell - gap;
+    return {
+        refs,
+        compactMembers,
+        cols,
+        rows,
+        visibleRows,
+        thumb,
+        width:Math.max(SMART_GROUP_MIN_WIDTH, Math.round(gridW + outerPad)),
+        height:Math.max(SMART_GROUP_MIN_HEIGHT, Math.round(gridH + outerPad + summarySpace))
+    };
+}
+const SMART_GROUP_ARRANGE_PADDING = 18;
+const SMART_GROUP_ARRANGE_GAP = 16;
+const SMART_GROUP_ARRANGE_HEADER = 44;
+// 把分组内的成员整理成整齐的网格（先行后列保持当前阅读顺序），列数尽量接近正方形，
+// 每个成员在所属单元格内居中；最后把分组框尺寸收敛到正好包住所有成员。
+function arrangeSmartGroupMembers(group, options={}){
+    if(!isSmartGroupNode(group)) return false;
+    const hasThumbImages = smartGroupImageRefs(group).some(ref => ref.item?.url);
+    if(hasThumbImages){
+        const compactMembers = smartGroupCompactMembers(group);
+        if(!options.skipUndo) pushUndo();
+        const layout = smartGroupThumbLayout(group);
+        if(!layout) return true;
+        const refs = layout.refs || [];
+        const thumb = Math.max(28, Math.round(Number(layout.thumb) || 96));
+        const gap = 8;
+        const cols = Math.max(1, Number(layout.cols) || 1);
+        const gridW = cols * thumb + Math.max(0, cols - 1) * gap;
+        const contentW = Math.max(0, Math.round(Number(layout.width) || SMART_GROUP_DEFAULT_WIDTH) - 32);
+        const originX = (Number(group.x) || 0) + 16 + Math.max(0, Math.round((contentW - gridW) / 2));
+        const originY = (Number(group.y) || 0) + 16 + 28;
+        group.w = Math.max(SMART_GROUP_MIN_WIDTH, Math.round(Number(layout.width) || SMART_GROUP_DEFAULT_WIDTH));
+        group.h = Math.max(SMART_GROUP_MIN_HEIGHT, Math.round(Number(layout.height) || SMART_GROUP_DEFAULT_HEIGHT));
+        const ordered = compactMembers.slice().sort((a, b) => {
+            const ra = nodeRect(a), rb = nodeRect(b);
+            const dy = (Number(ra.y) || 0) - (Number(rb.y) || 0);
+            if(Math.abs(dy) > 24) return dy;
+            return (Number(ra.x) || 0) - (Number(rb.x) || 0);
+        });
+        ordered.forEach((member, memberIndex) => {
+            const index = refs.length + memberIndex;
+            const col = index % cols;
+            const row = Math.floor(index / cols);
+            member.x = Math.round(originX + col * (thumb + gap));
+            member.y = Math.round(originY + row * (thumb + gap));
+            member.w = thumb;
+            member.h = thumb;
+            member.scale = 1;
+        });
+        if(group._memberZoom !== undefined) group._memberZoom = 1;
+        if(options.syncDom) syncSmartGroupMemberElements(group);
+        return true;
+    }
+    const members = smartGroupMembers(group);
+    if(!members.length) return false;
+    if(!options.skipUndo) pushUndo();
+    const ordered = members.slice().sort((a, b) => {
+        const ra = nodeRect(a), rb = nodeRect(b);
+        const dy = (Number(ra.y) || 0) - (Number(rb.y) || 0);
+        if(Math.abs(dy) > 24) return dy;
+        return (Number(ra.x) || 0) - (Number(rb.x) || 0);
+    });
+    // 归一化图片成员尺寸：清掉入组缩放写入的 w/h，回到自然尺寸。否则反复拖出/拖入会越缩越小，
+    // 且“整理”无法恢复——这是用户反馈的“拖出再拖入图片变小、整理也救不回来”的根因。
+    ordered.forEach(node => {
+        if(isSmartImageNode(node)){
+            delete node.w;
+            delete node.h;
+        }
+    });
+    const sizes = ordered.map(node => {
+        const r = nodeRect(node);
+        return {node, w:Math.max(40, Number(r.width) || 120), h:Math.max(40, Number(r.height) || 120)};
+    });
+    const count = sizes.length;
+    const pad = SMART_GROUP_ARRANGE_PADDING;
+    const gap = SMART_GROUP_ARRANGE_GAP;
+    const headerH = SMART_GROUP_ARRANGE_HEADER;
+    const cols = Math.max(1, Math.min(count, Math.round(Math.sqrt(count)) || 1));
+    const rows = Math.ceil(count / cols);
+    const colW = new Array(cols).fill(0);
+    const rowH = new Array(rows).fill(0);
+    sizes.forEach((s, i) => {
+        const c = i % cols, r = Math.floor(i / cols);
+        colW[c] = Math.max(colW[c], s.w);
+        rowH[r] = Math.max(rowH[r], s.h);
+    });
+    const colX = [];
+    let accX = 0;
+    for(let c = 0; c < cols; c++){ colX[c] = accX; accX += colW[c] + gap; }
+    const rowY = [];
+    let accY = 0;
+    for(let r = 0; r < rows; r++){ rowY[r] = accY; accY += rowH[r] + gap; }
+    const originX = (Number(group.x) || 0) + pad;
+    const originY = (Number(group.y) || 0) + headerH + pad;
+    sizes.forEach((s, i) => {
+        const c = i % cols, r = Math.floor(i / cols);
+        s.node.x = Math.round(originX + colX[c] + (colW[c] - s.w) / 2);
+        s.node.y = Math.round(originY + rowY[r] + (rowH[r] - s.h) / 2);
+    });
+    const totalW = colW.reduce((a, b) => a + b, 0) + gap * (cols - 1) + pad * 2;
+    const totalH = rowH.reduce((a, b) => a + b, 0) + gap * (rows - 1) + pad * 2 + headerH;
+    group.w = Math.max(SMART_GROUP_MIN_WIDTH, Math.round(totalW));
+    group.h = Math.max(SMART_GROUP_MIN_HEIGHT, Math.round(totalH));
+    // 成员已回到自然尺寸，分组缩放基准随之归零，避免后续再缩放时跳变。
+    if(group._memberZoom !== undefined) group._memberZoom = 1;
+    return true;
 }
 function mediaLayoutSize(img){
     const width = Number(img?.natural_w || img?.width || img?.w || img?.layout_w || img?.preview_w || 0);
@@ -1147,7 +1745,6 @@ function smartNodeInputThumbsHeight(images){
     return rows ? rows * 44 + (rows - 1) * 6 + 8 : 0;
 }
 function promptNodeInputImages(node){
-    if(!node?.llmEnabled) return [];
     return promptNodeInputMediaForLLM(node).filter(img => img?.url);
 }
 function promptNodeInputMediaForLLM(node){
@@ -1173,32 +1770,144 @@ function smartNodeInputThumbsHtml(images, opts={}){
 const PROMPT_LLM_INSTRUCTION_DEFAULT_H = 58;
 const PROMPT_LLM_INSTRUCTION_MIN_H = 40;
 const PROMPT_LLM_INSTRUCTION_MAX_H = 400;
+const PROMPT_SPLIT_PREVIEW_DEFAULT_H = 70;
+const PROMPT_SPLIT_PREVIEW_MIN_H = 40;
+const PROMPT_SPLIT_PREVIEW_MAX_H = 220;
+const PROMPT_SPLIT_RESIZE_BAR_H = 9;
 function promptLlmInstructionHeight(node){
     const h = Number(node?.llmInstructionHeight);
     if(!Number.isFinite(h)) return PROMPT_LLM_INSTRUCTION_DEFAULT_H;
     return Math.max(PROMPT_LLM_INSTRUCTION_MIN_H, Math.min(PROMPT_LLM_INSTRUCTION_MAX_H, Math.round(h)));
 }
+function promptNodeSeparator(node){
+    const raw = String(node?.promptSeparator ?? ';');
+    return raw === '' ? ';' : raw;
+}
+function promptNodePromptItems(node){
+    const text = String(node?.text || '').trim();
+    if(!text) return [];
+    if(node?.promptSplitEnabled !== true) return [text];
+    const sep = promptNodeSeparator(node);
+    if(!sep) return [text];
+    const items = text.split(sep).map(item => item.trim()).filter(Boolean);
+    return items.length > 1 ? items : [text];
+}
+function promptNodeSplitExtraHeight(node){
+    if(node?.promptSplitEnabled !== true) return 0;
+    return 25 + promptNodeSplitPreviewHeight(node) + PROMPT_SPLIT_RESIZE_BAR_H;
+}
+function promptNodeSplitPreviewHeight(node){
+    const h = Number(node?.promptSplitPreviewHeight);
+    if(!Number.isFinite(h)) return PROMPT_SPLIT_PREVIEW_DEFAULT_H;
+    return Math.max(PROMPT_SPLIT_PREVIEW_MIN_H, Math.min(PROMPT_SPLIT_PREVIEW_MAX_H, Math.round(h)));
+}
+function syncPromptNodeHeightForSplit(node, prevExtra=0){
+    if(!node) return;
+    if(node.type === 'smart-minimax') return runMinimaxNode(node.id);
+    const nextExtra = promptNodeSplitExtraHeight(node);
+    const explicitH = Number(node.h);
+    const currentH = Number.isFinite(explicitH) ? explicitH : 0;
+    const fallbackH = promptNodeMinHeight(node);
+    node.h = Math.max(fallbackH, currentH ? currentH - Math.max(0, prevExtra) + nextExtra : fallbackH);
+    node.w = Math.max(Number(node.w) || 0, 316);
+}
+function promptNodeMinHeight(node){
+    return node?.llmEnabled ? promptNodeExpandedHeight(node) : 240 + promptNodeSplitExtraHeight(node);
+}
+function promptTextItemsForNode(node, ctx=smartLoopContext){
+    if(!node) return [];
+    if(node.type === 'smart-prompt') return promptNodePromptItems(node);
+    if(node.type === 'smart-loop'){
+        const text = smartLoopPrompt(node, ctx);
+        return text ? [text] : [];
+    }
+    if(node.type === 'smart-group') return smartGroupMembers(node).flatMap(member => promptTextItemsForNode(member, ctx));
+    return [];
+}
+function promptNodeUpstreamPromptItems(node, ctx=smartLoopContext){
+    const seen = new Set();
+    return inputNodesFor(node).flatMap(input => promptTextItemsForNode(input, ctx)).map(text => String(text || '').trim()).filter(text => {
+        if(!text || seen.has(text)) return false;
+        seen.add(text);
+        return true;
+    });
+}
+function promptNodeUpstreamPromptText(node, ctx=smartLoopContext){
+    return promptNodeUpstreamPromptItems(node, ctx).join('\n\n');
+}
+function promptNodeLLMInputText(node, ctx=smartLoopContext){
+    const upstream = promptNodeUpstreamPromptText(node, ctx).trim();
+    const instruction = String(node?.llmInstruction || '').trim() || promptNodePromptItems(node).join('\n\n').trim();
+    return [upstream, instruction].filter(Boolean).join('\n\n');
+}
 function promptNodeExpandedHeight(node){
     // 指令文本框（发送给 LLM 的内容）可拖动加高，超出默认高度的部分要叠加进节点高度。
     const extra = Math.max(0, promptLlmInstructionHeight(node) - PROMPT_LLM_INSTRUCTION_DEFAULT_H);
-    return (node?.llmSystemEnabled ? 344 : 292) + smartNodeInputThumbsHeight(promptNodeInputImages(node)) + extra;
+    const upstreamExtra = node?.llmEnabled && promptNodeUpstreamPromptItems(node).length ? 74 : 0;
+    return (node?.llmSystemEnabled ? 420 : 360) + smartNodeInputThumbsHeight(promptNodeInputImages(node)) + extra + upstreamExtra + promptNodeSplitExtraHeight(node);
 }
 function promptNodeLayoutSize(node){
     const oldCollapsedH = 230;
     const oldExpandedH = node?.llmSystemEnabled ? 400 : 340;
     const explicitW = Number(node?.w);
     const explicitH = Number(node?.h);
+    if(isSmartGroupCompactMember(node) && Number.isFinite(explicitW) && explicitW > 24 && Number.isFinite(explicitH) && explicitH > 24){
+        return {width:Math.round(explicitW), height:Math.round(explicitH)};
+    }
     const width = !Number.isFinite(explicitW) || explicitW === 360 ? 316 : explicitW;
-    const fallbackH = node?.llmEnabled ? promptNodeExpandedHeight(node) : 194;
+    const fallbackH = promptNodeMinHeight(node);
     const legacyExpandedH = node?.llmSystemEnabled ? 344 : 292;
-    const height = !Number.isFinite(explicitH) || explicitH === oldCollapsedH || explicitH === oldExpandedH || explicitH === legacyExpandedH
+    const height = !Number.isFinite(explicitH) || explicitH === 194 || explicitH === oldCollapsedH || explicitH === oldExpandedH || explicitH === legacyExpandedH
         ? fallbackH
         : Math.max(explicitH, fallbackH);
     return {width:Math.round(width), height:Math.round(height)};
 }
+// 智能分组的图片网格布局：跟多图节点一致，但可见排数上限为 4（超过出现滚动），且缩略图无放大上限
+//（用户拉大分组时图片随之变大，不再封顶在原始尺寸）。
+function smartGroupImageGridLayout(node){
+    const images = (node?.images || []).filter(img => img?.url);
+    const count = images.length;
+    const s = mediaNodeDefaultScale(node);
+    if(count === 1){
+        const single = singleImageLayout(images[0], node, s);
+        const explicitW = Number(node?.w), explicitH = Number(node?.h);
+        const hasExplicit = Number.isFinite(explicitW) && explicitW > 24 && Number.isFinite(explicitH) && explicitH > 24;
+        // 容器有 16px 内边距（PAD=32）；无显式尺寸时把外框放大 PAD，以包住图片，避免“分组比图片还小”。
+        return hasExplicit ? single : {...single, width:single.width + 32, height:single.height + 32};
+    }
+    const baseThumb = Math.round(MEDIA_GROUP_THUMB_BASE * s);
+    const cell = baseThumb + 8;
+    const PAD = 32;
+    const explicitW = Number(node?.w);
+    const explicitH = Number(node?.h);
+    const cols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(count))));
+    const rows = Math.ceil(count / cols);
+    const visibleRows = Math.min(SMART_GROUP_MAX_VISIBLE_ROWS, rows);
+    if(Number.isFinite(explicitW) && explicitW > 40 && Number.isFinite(explicitH) && explicitH > 40){
+        // 用户拉伸过分组：按显式尺寸拟合，maxThumb 给一个极大值以解除“放大不超过原始”的限制。
+        const fitted = groupImageGridLayout(count, explicitW, explicitH, 100000, PAD, 8, SMART_GROUP_MAX_VISIBLE_ROWS);
+        return {cols:fitted.cols, rows:fitted.rows, visibleRows:fitted.visibleRows, width:Math.round(explicitW), height:fitted.visibleRows * (fitted.thumb + 8) - 8 + PAD, thumb:fitted.thumb};
+    }
+    const width = Math.max(Math.round(226 * s), cols * cell + PAD);
+    const height = visibleRows * cell - 8 + PAD;
+    return {cols, rows, visibleRows, width, height, thumb:baseThumb};
+}
 function imageLayout(images, scale=1, node=null){
+    if(node?.type === 'smart-group'){
+        const groupThumbLayout = smartGroupThumbLayout(node);
+        if(groupThumbLayout) return groupThumbLayout;
+        return {cols:1, rows:1, ...smartGroupLayoutSize(node), thumb:96, single:true};
+    }
     if(node?.type === 'smart-prompt') return {cols:1, rows:1, ...promptNodeLayoutSize(node), thumb:96, single:true};
-    if(node?.type === 'smart-loop') return {cols:1, rows:1, width:Math.round(Number(node.w) || smartLoopWidth(node)), height:Math.round(Math.max(Number(node.h) || 0, smartLoopHeight(node))), thumb:96, single:true};
+    if(node?.type === 'smart-minimax') return {cols:1, rows:1, ...smartMinimaxLayoutSize(node), thumb:96, single:true};
+    if(node?.type === 'smart-loop'){
+        const explicitW = Number(node.w);
+        const explicitH = Number(node.h);
+        if(isSmartGroupCompactMember(node) && Number.isFinite(explicitW) && explicitW > 24 && Number.isFinite(explicitH) && explicitH > 24){
+            return {cols:1, rows:1, width:Math.round(explicitW), height:Math.round(explicitH), thumb:96, single:true};
+        }
+        return {cols:1, rows:1, width:Math.round(Number(node.w) || smartLoopWidth(node)), height:Math.round(Math.max(Number(node.h) || 0, smartLoopHeight(node))), thumb:96, single:true};
+    }
     const count = (images || []).length;
     const s = node?.type === 'smart-image' || !node?.type ? mediaNodeDefaultScale(node) : (Number.isFinite(scale) && scale > 0 ? scale : 1);
     if(count === 0){
@@ -1265,9 +1974,122 @@ function fitSmartLoopNode(node){
     node.w = smartLoopWidth(node);
     node.h = smartLoopHeight(node);
 }
+function smartMinimaxLayoutSize(node){
+    const width = Math.max(860, Number(node?.w || 0) || 1040);
+    const height = Math.max(520, Number(node?.h || 0) || 640);
+    return {width, height};
+}
+
 function nodeRect(node){
     const layout = imageLayout(node.images || [], nodeScale(node), node);
     return {x:node.x || 0, y:node.y || 0, width:layout.width, height:layout.height};
+}
+function connectedSmartClusterIds(seedId){
+    const ids = new Set(nodes.map(n => n.id));
+    if(!ids.has(seedId)) return [];
+    const seen = new Set([seedId]);
+    const queue = [seedId];
+    while(queue.length){
+        const id = queue.shift();
+        (canvas?.connections || []).forEach(conn => {
+            if(conn.from !== id && conn.to !== id) return;
+            const next = conn.from === id ? conn.to : conn.from;
+            if(!ids.has(next) || seen.has(next)) return;
+            seen.add(next);
+            queue.push(next);
+        });
+    }
+    return [...seen];
+}
+function smartArrangeAtomicIds(ids){
+    const out = new Set((ids || []).filter(id => nodes.some(n => n.id === id)));
+    let changed = true;
+    while(changed){
+        changed = false;
+        nodes.filter(isSmartGroupNode).forEach(group => {
+            (group.items || []).forEach(itemId => {
+                if(!out.has(itemId)) return;
+                out.delete(itemId);
+                out.add(group.id);
+                changed = true;
+            });
+        });
+    }
+    return [...out];
+}
+function translateSmartNodeWithMembers(node, dx, dy, seen=new Set()){
+    if(!node || seen.has(node.id)) return;
+    seen.add(node.id);
+    node.x = Math.round((Number(node.x) || 0) + dx);
+    node.y = Math.round((Number(node.y) || 0) + dy);
+    if(isSmartGroupNode(node)){
+        smartGroupMembers(node).forEach(member => translateSmartNodeWithMembers(member, dx, dy, seen));
+    }
+}
+function moveSmartNodeAtom(node, x, y){
+    const dx = Math.round(x - (Number(node.x) || 0));
+    const dy = Math.round(y - (Number(node.y) || 0));
+    translateSmartNodeWithMembers(node, dx, dy);
+}
+function arrangeSmartIdsByConnections(ids){
+    const idSet = new Set(smartArrangeAtomicIds(ids));
+    const selectedNodes = [...idSet].map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    if(selectedNodes.length < 2) return false;
+    const rects = selectedNodes.map(node => ({node, rect:nodeRect(node)}));
+    const startX = Math.min(...rects.map(item => item.rect.x));
+    const startY = Math.min(...rects.map(item => item.rect.y));
+    const internal = (canvas?.connections || []).filter(c => idSet.has(c.from) && idSet.has(c.to));
+    const depth = new Map(selectedNodes.map(node => [node.id, 0]));
+    if(internal.length){
+        const indegree = new Map(selectedNodes.map(node => [node.id, 0]));
+        internal.forEach(c => indegree.set(c.to, (indegree.get(c.to) || 0) + 1));
+        const roots = [...indegree.entries()].filter(([, n]) => n === 0).map(([id]) => id);
+        const queue = roots.length ? roots.slice() : [selectedNodes[0].id];
+        const seen = new Set(queue);
+        while(queue.length){
+            const id = queue.shift();
+            internal.filter(c => c.from === id).forEach(c => {
+                depth.set(c.to, Math.max(depth.get(c.to) || 0, (depth.get(id) || 0) + 1));
+                if(!seen.has(c.to)){
+                    seen.add(c.to);
+                    queue.push(c.to);
+                }
+            });
+        }
+    }
+    const groups = new Map();
+    selectedNodes.forEach(node => {
+        const d = depth.get(node.id) || 0;
+        if(!groups.has(d)) groups.set(d, []);
+        groups.get(d).push(node);
+    });
+    const sortedDepths = [...groups.keys()].sort((a, b) => a - b);
+    let x = startX;
+    sortedDepths.forEach(d => {
+        const col = groups.get(d).slice().sort((a, b) => nodeRect(a).y - nodeRect(b).y || String(a.id).localeCompare(String(b.id)));
+        let y = startY;
+        let maxW = 0;
+        col.forEach(node => {
+            const rect = nodeRect(node);
+            moveSmartNodeAtom(node, x, y);
+            y += Math.max(110, rect.height) + 56;
+            maxW = Math.max(maxW, Math.max(180, rect.width));
+        });
+        x += maxW + 180;
+    });
+    return true;
+}
+function arrangeSelectedSmartNodes(){
+    if(!canvas) return;
+    const explicit = selectedNodeIds().filter(id => nodes.some(n => n.id === id));
+    if(!explicit.length) return;
+    const ids = smartArrangeAtomicIds(explicit.length > 1 ? explicit : connectedSmartClusterIds(explicit[0]));
+    if(ids.length < 2) return;
+    pushUndo();
+    if(!arrangeSmartIdsByConnections(ids)) return;
+    render();
+    scheduleSave();
+    toast('已整理选中节点');
 }
 function applyViewport(){
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
@@ -1279,6 +2101,7 @@ function applyViewport(){
     shell.style.backgroundSize = '24px 24px';
     shell.style.backgroundPosition = '0 0';
     renderMinimap();
+    scheduleSmartImageResolutionSync(world, 120);
 }
 function screenToWorld(event){
     const rect = shell.getBoundingClientRect();
@@ -1295,13 +2118,14 @@ function viewportCenter(){
 }
 function renderMinimap(){
     if(!minimapContent || !minimapViewport) return;
+    smartArrangeBtn?.classList.toggle('visible', selectedNodeIds().length > 0);
     const width = minimapContent.clientWidth || 170;
     const height = minimapContent.clientHeight || 108;
     const viewW = shell.clientWidth / viewport.scale;
     const viewH = shell.clientHeight / viewport.scale;
     const viewX = -viewport.x / viewport.scale;
     const viewY = -viewport.y / viewport.scale;
-    const rects = nodes.map(nodeRect);
+    const rects = nodes.filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID).map(nodeRect);
     rects.push({x:viewX, y:viewY, width:viewW, height:viewH});
     const minX = Math.min(...rects.map(r => r.x), -200);
     const minY = Math.min(...rects.map(r => r.y), -200);
@@ -1439,26 +2263,123 @@ function runningHubProvider(){
 }
 function runningHubEntries(kind){
     const provider = runningHubProvider();
+    if(kind === 'model'){
+        return (provider?.image_models || []).map(model => ({
+            id:String(model || '').trim(),
+            title:String(model || '').trim(),
+            enabled:true
+        })).filter(item => item.id);
+    }
     const key = kind === 'workflow' ? 'rh_workflows' : 'rh_apps';
     return Array.isArray(provider?.[key]) ? provider[key].filter(item => item?.enabled !== false && item?.hidden !== true) : [];
 }
 function runningHubEntryId(entry, kind){
+    if(kind === 'model') return String(entry?.id || entry?.model || entry?.title || '').trim();
     return String(kind === 'workflow' ? (entry?.workflowId || entry?.id || '') : (entry?.appId || entry?.webappId || entry?.id || '')).trim();
 }
 function runningHubEntryLabel(entry, kind){
     const id = runningHubEntryId(entry, kind);
+    if(kind === 'model') return entry?.title || entry?.name || id;
     return entry?.title || entry?.name || (kind === 'workflow' ? `Workflow ${id}` : `AI App ${id}`);
+}
+function smartMinimaxEngine(node){
+    return String(node?.minimaxEngine || '').trim().toLowerCase() === 'runninghub'
+        ? 'runninghub'
+        : SMART_MINIMAX_DEFAULT_ENGINE;
+}
+function smartMinimaxRunningHubEntry(node=null){
+    const entries = runningHubEntries('workflow');
+    const requestedId = String(node?.minimaxRunningHubWorkflowId || '').trim();
+    const titleKey = SMART_MINIMAX_RUNNINGHUB_WORKFLOW_TITLE.toLowerCase().replace(/\s+/g, '');
+    let entry = requestedId ? entries.find(item => runningHubEntryId(item, 'workflow') === requestedId) : null;
+    if(!entry) entry = entries.find(item => runningHubEntryId(item, 'workflow') === SMART_MINIMAX_RUNNINGHUB_WORKFLOW_ID);
+    if(!entry){
+        entry = entries.find(item => {
+            const title = String(runningHubEntryLabel(item, 'workflow') || '').toLowerCase().replace(/\s+/g, '');
+            return title === titleKey || (/minimax/.test(title) && /多参视频/.test(title));
+        });
+    }
+    if(entry && node) node.minimaxRunningHubWorkflowId = runningHubEntryId(entry, 'workflow');
+    return entry || null;
+}
+function smartMinimaxRunningHubFieldText(field){
+    return [
+        field?.nodeId,
+        field?.fieldName,
+        field?.label,
+        field?.group,
+        field?.note
+    ].map(value => String(value || '')).join(' ').toLowerCase();
+}
+function smartMinimaxRunningHubFieldMatches(field, patterns=[], fallbackKeys=[]){
+    const key = rhParamKey(field?.nodeId, field?.fieldName);
+    const text = smartMinimaxRunningHubFieldText(field);
+    return fallbackKeys.includes(key) || patterns.some(pattern => pattern.test(text));
+}
+function smartMinimaxRunningHubFullAspectField(field){
+    const key = rhParamKey(field?.nodeId, field?.fieldName);
+    const text = smartMinimaxRunningHubFieldText(field);
+    const defaultValue = rhDefaultValue(field);
+    return key === '115::aspect_ratio'
+        || /resolution\s*selector|size/.test(text)
+        || /\d+\s*:\s*\d+\s*\([^)]+\)/.test(defaultValue);
+}
+function smartMinimaxFullAspectLabel(ratio){
+    return ({
+        '16:9':'16:9 (Widescreen)',
+        '9:16':'9:16 (Portrait)',
+        '1:1':'1:1 (Square)',
+        '4:3':'4:3 (Standard)',
+        '3:4':'3:4 (Portrait)',
+        '21:9':'21:9 (Ultrawide)'
+    })[ratio] || ratio;
+}
+function smartMinimaxRunningHubValue(field, desired){
+    const wanted = String(desired ?? '').trim();
+    if(smartMinimaxRunningHubFullAspectField(field)) return wanted;
+    const options = rhExtractFieldOptions(field) || [];
+    if(options.length){
+        const exact = options.find(option => String(option).trim() === wanted);
+        if(exact !== undefined) return exact;
+        const normalized = wanted.toLowerCase().replace(/\s+/g, '');
+        const similar = options.find(option => String(option).toLowerCase().replace(/\s+/g, '') === normalized);
+        if(similar !== undefined) return similar;
+        const numericWanted = Number(wanted);
+        if(Number.isFinite(numericWanted)){
+            const numeric = options.find(option => Number(option) === numericWanted);
+            if(numeric !== undefined) return numeric;
+        }
+        return rhDefaultValue(field) || options[0] || wanted;
+    }
+    const kind = rhFieldKind(field);
+    if(['number','slider'].includes(kind) && wanted !== '' && Number.isFinite(Number(wanted))) return Number(wanted);
+    return desired;
+}
+function smartMinimaxRunningHubFieldsForConfig(fields){
+    return (fields || []).map(field => {
+        const kind = rhFieldKind(field);
+        return ['image','video','audio'].includes(kind) ? {...field, required:false} : {...field};
+    });
+}
+function smartMinimaxSetRunningHubParam(sourceSettings, fields, patterns, fallbackKeys, desired){
+    const field = (fields || []).find(item => smartMinimaxRunningHubFieldMatches(item, patterns, fallbackKeys));
+    if(!field || desired === undefined || desired === null) return null;
+    sourceSettings.rhParams[rhParamKey(field.nodeId, field.fieldName)] = {
+        value:smartMinimaxRunningHubValue(field, desired)
+    };
+    return field;
 }
 function runningHubEntryKey(kind, id){
     return `${kind}:${String(id || '').trim()}`;
 }
 function parseRunningHubEntryKey(value){
     const text = String(value || '').trim();
-    const match = text.match(/^(app|workflow):(.+)$/);
+    const match = text.match(/^(app|workflow|model):(.+)$/);
     return match ? {kind:match[1], id:match[2].trim()} : null;
 }
 function runningHubAllEntries(){
     return [
+        ...runningHubEntries('model').map(entry => ({kind:'model', id:runningHubEntryId(entry, 'model'), entry})).filter(x => x.id),
         ...runningHubEntries('app').map(entry => ({kind:'app', id:runningHubEntryId(entry, 'app'), entry})).filter(x => x.id),
         ...runningHubEntries('workflow').map(entry => ({kind:'workflow', id:runningHubEntryId(entry, 'workflow'), entry})).filter(x => x.id)
     ];
@@ -1484,6 +2405,14 @@ function rhWorkflowJsonFromSources(...sources){
 function rhCurrentKind(sourceSettings=settings){
     return selectedRunningHubRef(sourceSettings)?.kind || 'app';
 }
+function runningHubSelectedModel(sourceSettings=settings){
+    const ref = selectedRunningHubRef(sourceSettings);
+    return ref?.kind === 'model' ? ref.id : '';
+}
+function runningHubModelApiSettings(sourceSettings=settings){
+    const model = runningHubSelectedModel(sourceSettings);
+    return {...(sourceSettings || settings), engine:'api', apiKind:'image', provider_id:'runninghub', model};
+}
 function rhUsableFields(fields){
     const list = Array.isArray(fields) ? fields : [];
     if(!list.length) return [];
@@ -1492,8 +2421,10 @@ function rhUsableFields(fields){
 }
 function rhActiveFields(sourceSettings=settings){
     const ref = selectedRunningHubRef(sourceSettings);
-    let fields = rhEntryFields(ref?.entry);
-    if(ref?.kind === 'workflow'){
+    let fields = Array.isArray(sourceSettings?.rhFields) && sourceSettings.rhFields.length
+        ? sourceSettings.rhFields
+        : rhEntryFields(ref?.entry);
+    if(ref?.kind === 'workflow' && !(Array.isArray(sourceSettings?.rhFields) && sourceSettings.rhFields.length)){
         const cached = runningHubWorkflowCache[ref.id];
         if(Array.isArray(cached?.fields) && cached.fields.length) fields = cached.fields;
     }
@@ -1502,6 +2433,7 @@ function rhActiveFields(sourceSettings=settings){
 }
 function runningHubRunNeedsPrompt(sourceSettings=settings){
     if((sourceSettings || settings).engine !== 'runninghub') return true;
+    if(runningHubSelectedModel(sourceSettings)) return true;
     const fields = rhActiveFields(sourceSettings);
     const promptFields = fields.filter(field => rhFieldRole(field) === 'prompt');
     if(!promptFields.length) return false;
@@ -1569,16 +2501,26 @@ function providerImageModels(providerId){
     if(providerId === 'volcengine') return volcengineProvider().image_models || [];
     return (apiProviders || []).find(p => p.id === providerId)?.image_models || [];
 }
+const JIMENG_UPSCALE_RESOLUTIONS = ['2k', '4k', '8k'];
+function isJimengProviderId(providerId){
+    const id = String(providerId || '').trim().toLowerCase();
+    const provider = (apiProviders || []).find(item => String(item.id || '').trim().toLowerCase() === id);
+    return id === 'jimeng' || String(provider?.protocol || '').trim().toLowerCase() === 'jimeng';
+}
+function jimengImageProviderId(){
+    const provider = imageProviders().find(item => isJimengProviderId(item.id));
+    return provider?.id || (isJimengProviderId(settings.provider_id) ? settings.provider_id : '');
+}
 // 即梦图生图（挂了参考图）不支持 3.0/3.1，此时从模型下拉里隐藏它们。
 const JIMENG_IMAGE2IMAGE_UNSUPPORTED = ['3.0', '3.1'];
 function jimengImageEditMode(){
-    if(settings.provider_id !== 'jimeng') return false;
+    if(!isJimengProviderId(settings.provider_id)) return false;
     const node = activeComposerNode() || selectedNode();
     const refs = node ? visibleReferenceImagesFor(node) : [];
     return refs.length > 0;
 }
 function filterJimengImageModels(models){
-    if(settings.provider_id !== 'jimeng' || !jimengImageEditMode()) return models;
+    if(!isJimengProviderId(settings.provider_id) || !jimengImageEditMode()) return models;
     return (models || []).filter(m => !JIMENG_IMAGE2IMAGE_UNSUPPORTED.includes(String(m)));
 }
 let _jimengLastEditMode = null;
@@ -1586,7 +2528,7 @@ let _jimengModelRefreshing = false;
 // 参考图增删导致即梦文生图/图生图切换时，重新渲染参数面板以更新模型下拉。
 function syncJimengModelPillForRefs(){
     if(_jimengModelRefreshing) return;
-    if(settings.provider_id !== 'jimeng' || settings.engine !== 'api' || settings.apiKind === 'video'){
+    if(!isJimengProviderId(settings.provider_id) || settings.engine !== 'api' || settings.apiKind === 'video'){
         _jimengLastEditMode = null;
         return;
     }
@@ -1594,15 +2536,15 @@ function syncJimengModelPillForRefs(){
     if(mode === _jimengLastEditMode) return;
     _jimengLastEditMode = mode;
     _jimengModelRefreshing = true;
-    try { renderDynamicParams(); } finally { _jimengModelRefreshing = false; }
+    try { scheduleDynamicParamsRefresh(80); } finally { _jimengModelRefreshing = false; }
 }
 // 即梦各视频指令支持的模型集合不同，按当前参考素材推断指令并过滤模型下拉。
-const JIMENG_SEEDANCE_VIDEO_MODELS = ['seedance2.0_vip', 'seedance2.0fast_vip', 'seedance2.0', 'seedance2.0fast'];
+const JIMENG_SEEDANCE_VIDEO_MODELS = ['seedance2.0_vip', 'seedance2.0fast_vip', 'seedance2.0', 'seedance2.0fast', 'seedance2.0mini'];
 const JIMENG_VIDEO_MODELS_BY_COMMAND = {
     text2video: JIMENG_SEEDANCE_VIDEO_MODELS,
     multimodal2video: JIMENG_SEEDANCE_VIDEO_MODELS,
-    image2video: ['3.0', '3.0fast', '3.0pro', '3.5pro', ...JIMENG_SEEDANCE_VIDEO_MODELS],
-    frames2video: ['3.0', '3.5pro', ...JIMENG_SEEDANCE_VIDEO_MODELS],
+    image2video: ['seedance1.0fast', 'seedance1.5pro', ...JIMENG_SEEDANCE_VIDEO_MODELS],
+    frames2video: ['seedance1.5pro', ...JIMENG_SEEDANCE_VIDEO_MODELS],
 };
 function jimengVideoCommand(){
     const node = activeComposerNode() || selectedNode();
@@ -1615,7 +2557,7 @@ function jimengVideoCommand(){
     return 'text2video';
 }
 function filterJimengVideoModels(models){
-    if(settings.videoProvider !== 'jimeng') return models;
+    if(!isJimengProviderId(settings.videoProvider)) return models;
     const allowed = JIMENG_VIDEO_MODELS_BY_COMMAND[jimengVideoCommand()];
     if(!allowed) return models; // multiframe2video 等：官方规格未知，不过滤
     return (models || []).filter(m => allowed.includes(String(m)));
@@ -1623,7 +2565,7 @@ function filterJimengVideoModels(models){
 let _jimengLastVideoCommand = null;
 function syncJimengVideoModelPillForRefs(){
     if(_jimengModelRefreshing) return;
-    if(settings.videoProvider !== 'jimeng' || settings.engine !== 'api' || settings.apiKind !== 'video'){
+    if(!isJimengProviderId(settings.videoProvider) || settings.engine !== 'api' || settings.apiKind !== 'video'){
         _jimengLastVideoCommand = null;
         return;
     }
@@ -1631,7 +2573,7 @@ function syncJimengVideoModelPillForRefs(){
     if(command === _jimengLastVideoCommand) return;
     _jimengLastVideoCommand = command;
     _jimengModelRefreshing = true;
-    try { renderDynamicParams(); } finally { _jimengModelRefreshing = false; }
+    try { scheduleDynamicParamsRefresh(80); } finally { _jimengModelRefreshing = false; }
 }
 function sanitizeSmartApiSelection(target=settings){
     if(!target || typeof target !== 'object') return target;
@@ -1654,7 +2596,7 @@ function sanitizeSmartApiSelection(target=settings){
     }
     if((target.engine || 'api') === 'api' && (target.apiKind || 'image') !== 'video'){
         const allowAuto = isGptImageAutoSizeModel(target.model);
-        if(!target.resolution) target.resolution = allowAuto ? 'auto' : '1k';
+        if(!target.resolution) target.resolution = allowAuto ? defaultSmartApiResolution(target.model) : '1k';
         if(!allowAuto && target.resolution === 'auto') target.resolution = '1k';
     }
     if(target.videoProvider){
@@ -1821,7 +2763,7 @@ function normalizeApiSizeSettings(prefix=''){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
     const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
-    if(!settings[resKey]) settings[resKey] = allowAuto ? 'auto' : '1k';
+    if(!settings[resKey]) settings[resKey] = allowAuto ? defaultSmartApiResolution(settings.model) : '1k';
     if(!allowAuto && settings[resKey] === 'auto') settings[resKey] = '1k';
     if(settings[resKey] === 'auto' && !settings[ratioKey]) settings[ratioKey] = 'square';
 }
@@ -1841,8 +2783,87 @@ function comfyParamValue(field){
     return field.default ?? (field.type === 'boolean' ? false : (field.type === 'number' || field.type === 'slider' ? 0 : ''));
 }
 function updateProviderModels(){ renderDynamicParams(); }
+let dynamicParamsRefreshTimer = 0;
+let dynamicParamsRefreshIdle = 0;
+let dynamicParamsRefreshSeq = 0;
+function scheduleDynamicParamsRefresh(delay=120){
+    if(dynamicParamsRefreshTimer){
+        clearTimeout(dynamicParamsRefreshTimer);
+        dynamicParamsRefreshTimer = 0;
+    }
+    if(dynamicParamsRefreshIdle && window.cancelIdleCallback){
+        window.cancelIdleCallback(dynamicParamsRefreshIdle);
+        dynamicParamsRefreshIdle = 0;
+    }
+    const seq = ++dynamicParamsRefreshSeq;
+    const run = () => {
+        dynamicParamsRefreshTimer = 0;
+        dynamicParamsRefreshIdle = 0;
+        if(seq !== dynamicParamsRefreshSeq) return;
+        renderDynamicParams();
+    };
+    if(window.requestIdleCallback){
+        dynamicParamsRefreshIdle = window.requestIdleCallback(run, {timeout:Math.max(180, Number(delay) + 260)});
+    } else {
+        dynamicParamsRefreshTimer = setTimeout(run, Math.max(0, Number(delay) || 0));
+    }
+}
+function controlTypeKey(el){
+    return el ? Array.from(el.classList).find(c => c !== 'smart-control' && c.endsWith('-control')) || '' : '';
+}
+// 记住重渲染前哪个控件的弹层是打开的：pinned=点击药丸锁定，interacting=悬浮打开后点了里面的参数。
+// 重渲染会重建 DOM、丢掉这两个状态，所以渲染后要按原样恢复，否则点一下就收起来了。
+function openControlState(){
+    const el = dynamicParams?.querySelector('.smart-control.pinned, .smart-control.interacting');
+    const key = controlTypeKey(el);
+    if(!key) return null;
+    return { key, pinned: el.classList.contains('pinned'), interacting: el.classList.contains('interacting') };
+}
+function restoreOpenControl(state){
+    if(!state) return;
+    const match = dynamicParams?.querySelector(`.smart-control.${state.key}`);
+    if(!match) return;
+    if(state.pinned) match.classList.add('pinned');
+    if(state.interacting) match.classList.add('interacting');
+}
+function dynamicParamsScrollSnapshot(){
+    if(!dynamicParams) return null;
+    return {
+        top:dynamicParams.scrollTop || 0,
+        left:dynamicParams.scrollLeft || 0,
+        sizePickers:[...dynamicParams.querySelectorAll('.size-picker-control')].map(ctrl => ({
+            key:controlTypeKey(ctrl),
+            lists:[...ctrl.querySelectorAll('.size-picker-list')].map(list => ({top:list.scrollTop || 0, left:list.scrollLeft || 0}))
+        }))
+    };
+}
+function restoreDynamicParamsScroll(snapshot){
+    if(!snapshot || !dynamicParams) return;
+    const apply = () => {
+        dynamicParams.scrollTop = snapshot.top || 0;
+        dynamicParams.scrollLeft = snapshot.left || 0;
+        const used = new Set();
+        (snapshot.sizePickers || []).forEach(item => {
+            const pickers = [...dynamicParams.querySelectorAll('.size-picker-control')];
+            const index = pickers.findIndex((ctrl, i) => !used.has(i) && (!item.key || controlTypeKey(ctrl) === item.key));
+            if(index < 0) return;
+            used.add(index);
+            const lists = pickers[index].querySelectorAll('.size-picker-list');
+            (item.lists || []).forEach((pos, listIndex) => {
+                const list = lists[listIndex];
+                if(!list) return;
+                list.scrollTop = pos.top || 0;
+                list.scrollLeft = pos.left || 0;
+            });
+        });
+    };
+    apply();
+    requestAnimationFrame(apply);
+}
 function renderDynamicParams(){
     if(!dynamicParams) return;
+    const keepOpen = openControlState();
+    const scrollState = dynamicParamsScrollSnapshot();
     settings.engine = ['api','volcengine','modelscope','comfy','runninghub'].includes(settings.engine) ? settings.engine : 'api';
     settings.apiKind = settings.apiKind === 'video' ? 'video' : 'image';
     clearVolcengineSelectionOutsideVolcengine(settings);
@@ -1860,6 +2881,8 @@ function renderDynamicParams(){
     else if(settings.engine === 'runninghub') renderRunningHubParams();
     else renderComfyParams();
     bindDynamicParams();
+    restoreOpenControl(keepOpen);
+    restoreDynamicParamsScroll(scrollState);
     updatePromptPlaceholder();
     persistActiveSmartSettings();
     if(window.lucide) lucide.createIcons();
@@ -1868,21 +2891,27 @@ function renderApiParams(){
     const providers = imageProviders();
     if(!settings.provider_id || !providers.some(p => p.id === settings.provider_id)) settings.provider_id = providers[0]?.id || '';
     const models = filterJimengImageModels(providerImageModels(settings.provider_id));
-    const previousModel = settings.model;
     if(!settings.model || !models.includes(settings.model)) settings.model = models[0] || '';
-    if(previousModel !== settings.model && settings.resolution !== 'custom') settings.resolution = defaultSmartApiResolution(settings.model);
+    // 切换平台/模型时保留用户已选的分辨率（记忆），normalizeApiSizeSettings 只会修正非法的 auto。
     normalizeApiSizeSettings('');
     const outpaintLocked = settings.outpaintResolutionLocked === true;
     dynamicParams.innerHTML = `
         ${renderProviderControl(providers)}
         ${renderModelControl(models)}
-        ${renderResolutionControl('')}
-        ${outpaintLocked || settings.resolution === 'auto' ? '' : renderRatioControl('', true)}
-        ${outpaintLocked ? '' : renderInlineCustomSizeFields('')}
-        ${outpaintLocked || settings.resolution === 'auto' ? '' : renderInlineCustomRatioFields('')}
+        ${renderSizePickerControl('', true)}
         ${renderQualityControl()}
         ${renderCountVisualControl()}
+        ${isJimengProviderId(settings.provider_id) ? renderJimengUpscaleControl() : ''}
     `;
+}
+function renderJimengUpscaleControl(){
+    const current = JIMENG_UPSCALE_RESOLUTIONS.includes(settings.jimengUpscaleRes) ? settings.jimengUpscaleRes : '2k';
+    return `<div class="smart-control upscale-control jimeng-upscale-control">
+        <button class="smart-pill" type="button" title="${escapeAttr(tr('smart.jimengUpscale'))}"><i data-lucide="maximize-2"></i><span>${escapeHtml(tr('smart.jimengUpscale'))} · ${escapeHtml(current.toUpperCase())}</span><i data-lucide="chevron-down" class="pill-caret"></i></button>
+        <div class="smart-popover compact-popover"><div class="smart-popover-title">${escapeHtml(tr('smart.upscaleTarget'))}</div>
+            <div class="model-list">${JIMENG_UPSCALE_RESOLUTIONS.map(value => `<button type="button" class="direct-option ${value === current ? 'active' : ''}" data-smart-param="jimengUpscaleRes" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(value.toUpperCase())}</span></button>`).join('')}</div>
+        </div>
+    </div>`;
 }
 function renderApiVideoParams(){
     const providers = videoApiProviders();
@@ -1902,7 +2931,7 @@ function renderApiVideoParams(){
         ${renderVideoToggleControl('videoWatermark', tr('smart.videoWatermark'))}
         ${renderVideoToggleControl('videoMultimodal', tr('smart.videoMultimodal'))}
         ${renderVideoToggleControl('videoUseFrameRoles', tr('smart.videoUseFrameRoles'))}
-        ${settings.videoProvider === 'jimeng' ? '' : renderVideoTrustedAssetControl()}
+        ${isJimengProviderId(settings.videoProvider) ? '' : renderVideoTrustedAssetControl()}
     `;
 }
 function renderVolcengineParams(){
@@ -1916,10 +2945,7 @@ function renderVolcengineParams(){
     dynamicParams.innerHTML = `
         ${renderProviderControl(providers)}
         ${renderModelControl(models)}
-        ${renderResolutionControl('')}
-        ${outpaintLocked ? '' : renderRatioControl('', true)}
-        ${outpaintLocked ? '' : renderInlineCustomSizeFields('')}
-        ${outpaintLocked ? '' : renderInlineCustomRatioFields('')}
+        ${renderSizePickerControl('', true)}
         ${renderQualityControl()}
         ${renderCountVisualControl()}
     `;
@@ -1956,6 +2982,18 @@ function renderRunningHubParams(){
         dynamicParams.innerHTML = `<div class="muted-note">${escapeHtml(tr('smart.rhNeedConfig'))}</div>`;
         return;
     }
+    if(ref.kind === 'model'){
+        settings.provider_id = 'runninghub';
+        settings.model = ref.id;
+        normalizeApiSizeSettings('');
+        dynamicParams.innerHTML = `
+            ${renderRhConfigControl(ref)}
+            ${renderSizePickerControl('', true)}
+            ${renderQualityControl()}
+            ${renderCountVisualControl()}
+        `;
+        return;
+    }
     const mediaFields = fields.filter(f => ['image','video','audio'].includes(rhFieldRole(f))).length;
     const promptFields = fields.filter(f => rhFieldRole(f) === 'prompt').length;
     dynamicParams.innerHTML = `
@@ -1967,6 +3005,7 @@ function renderRunningHubParams(){
     `;
 }
 function renderRhConfigControl(ref){
+    const models = runningHubEntries('model');
     const apps = runningHubEntries('app');
     const workflows = runningHubEntries('workflow');
     const selected = ref ? runningHubEntryKey(ref.kind, ref.id) : '';
@@ -1975,7 +3014,8 @@ function renderRhConfigControl(ref){
         ${entries.map(entry => {
             const id = runningHubEntryId(entry, kind);
             const key = runningHubEntryKey(kind, id);
-            return `<button type="button" class="direct-option rh-entry-option ${key === selected ? 'active' : ''}" data-smart-param="rhConfigKey" data-smart-value="${escapeHtml(key)}"><i data-lucide="${kind === 'workflow' ? 'workflow' : 'sparkles'}"></i><span>${escapeHtml(runningHubEntryLabel(entry, kind))}</span></button>`;
+            const icon = kind === 'workflow' ? 'workflow' : kind === 'model' ? 'box' : 'sparkles';
+            return `<button type="button" class="direct-option rh-entry-option ${key === selected ? 'active' : ''}" data-smart-param="rhConfigKey" data-smart-value="${escapeHtml(key)}"><i data-lucide="${icon}"></i><span>${escapeHtml(runningHubEntryLabel(entry, kind))}</span></button>`;
         }).join('')}
     ` : '';
     return `<div class="smart-control rh-config-control">
@@ -1983,7 +3023,7 @@ function renderRhConfigControl(ref){
         <div class="smart-popover compact-popover rh-picker-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.rhConfig'))}</div>
             <div class="model-list rh-config-list">
-                ${groupHtml('app', apps, 'AI 应用')}${groupHtml('workflow', workflows, '工作流') || ''}
+                ${groupHtml('model', models, '模型 API')}${groupHtml('app', apps, 'AI 应用')}${groupHtml('workflow', workflows, '工作流') || ''}
             </div>
         </div>
     </div>`;
@@ -2021,10 +3061,7 @@ function renderMsParams(){
     dynamicParams.innerHTML = `
         ${renderMsFunctionControl()}
         ${renderMsCustomModelPill()}
-        ${renderResolutionControl('ms')}
-        ${renderRatioControl('ms', false)}
-        ${renderInlineCustomSizeFields('ms')}
-        ${renderInlineCustomRatioFields('ms')}
+        ${renderSizePickerControl('ms', false)}
         ${renderCountVisualControl()}
     `;
 }
@@ -2273,6 +3310,80 @@ function renderResolutionControl(prefix=''){
             <div class="seg-row">
                 ${options.map(value => `<button type="button" class="${value === current ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}" ${value === 'auto' && !allowAuto ? 'disabled' : ''}>${value === 'auto' ? '自动' : (value === 'custom' ? escapeHtml(tr('smart.custom')) : value.toUpperCase())}</button>`).join('')}
             </div>
+        </div>
+    </div>`;
+}
+function sizePickerScope(prefix=''){
+    const resKey = prefix ? `${prefix}Resolution` : 'resolution';
+    const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
+    const value = settings[resKey] || ((!prefix && settings.engine === 'api') ? defaultSmartApiResolution(settings.model) : '1k');
+    if(value === 'auto') return 'auto';
+    if(value === 'custom' || settings[ratioKey] === 'custom') return 'custom';
+    return 'preset';
+}
+function sizePickerDefaultResolution(prefix=''){
+    const value = (!prefix && settings.engine === 'api') ? defaultSmartApiResolution(settings.model) : '1k';
+    return value === 'auto' ? '1k' : value;
+}
+function sizePickerLabel(prefix=''){
+    const scope = sizePickerScope(prefix);
+    if(scope === 'auto') return '自动';
+    if(scope === 'custom'){
+        const resKey = prefix ? `${prefix}Resolution` : 'resolution';
+        const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
+        const resText = resolutionLabel(prefix);
+        const ratioText = ratioLabel(prefix);
+        if(settings[resKey] === 'custom' && settings[ratioKey] === 'custom') return `自定义 · ${resText} · ${ratioText}`;
+        if(settings[resKey] === 'custom') return `自定义 · ${resText}`;
+        if(settings[ratioKey] === 'custom') return `自定义 · ${ratioText} · ${resText}`;
+        return `自定义 · ${resText}`;
+    }
+    return `${ratioLabel(prefix)} · ${resolutionLabel(prefix)}`;
+}
+function renderSizePickerControl(prefix='', includeSource=false){
+    const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
+    const resKey = prefix ? `${prefix}Resolution` : 'resolution';
+    const customRatioKey = prefix ? `${prefix}CustomRatio` : 'customRatio';
+    if(settings[ratioKey] === 'source') applySourceRatioToSettings(prefix);
+    const scope = sizePickerScope(prefix);
+    const options = (!prefix && settings.engine === 'api') ? ['auto','1k','2k','4k'] : ['1k','2k','4k'];
+    const currentRes = settings[resKey] || ((!prefix && settings.engine === 'api') ? defaultSmartApiResolution(settings.model) : '1k');
+    const currentRatio = settings[ratioKey] || 'square';
+    const currentCustomRatio = settings[customRatioKey] || (currentRatio === 'source' ? sourceImageRatioLabel(prefix) : '');
+    const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
+    const ratios = [
+        ['square','1:1','正方形'], ['portrait','2:3','竖图'], ['landscape','3:2','横图'], ['portrait43','3:4','竖图'], ['landscape43','4:3','横图'],
+        ['story','9:16','竖屏'], ['wide','16:9','宽屏'], ['ultrawide','21:9','超宽'], ['ultratall','9:21','超竖'],
+        ...(includeSource ? [['source', sourceImageRatioLabel(prefix) || '原图', '适配输入']] : [])
+    ];
+    const wKey = prefix ? `${prefix}CustomWidth` : 'customWidth';
+    const hKey = prefix ? `${prefix}CustomHeight` : 'customHeight';
+    return `<div class="smart-control size-picker-control ${scope === 'auto' ? 'auto-mode' : ''} ${scope === 'custom' ? 'custom-mode' : ''}">
+        <button class="smart-pill size-picker-pill" type="button"><i data-lucide="scan-line"></i><span class="size-picker-label"><span class="size-picker-type">尺寸</span><span class="size-picker-dot"></span><span class="size-picker-value">${escapeHtml(sizePickerLabel(prefix))}</span></span></button>
+        <div class="smart-popover size-picker-popover">
+            <div class="size-picker-head">
+                <div class="smart-popover-title">尺寸选择</div>
+                <div class="size-picker-scope">
+                    <button type="button" class="${scope === 'auto' ? 'active' : ''}" data-size-scope="auto" data-size-prefix="${escapeHtml(prefix)}" ${allowAuto ? '' : 'disabled'}>自动</button>
+                    <button type="button" class="${scope === 'preset' ? 'active' : ''}" data-size-scope="preset" data-size-prefix="${escapeHtml(prefix)}">系统参数</button>
+                    <button type="button" class="${scope === 'custom' ? 'active' : ''}" data-size-scope="custom" data-size-prefix="${escapeHtml(prefix)}">自定义</button>
+                </div>
+            </div>
+            ${scope === 'auto' ? `<div class="size-picker-pane size-picker-auto"><div class="size-picker-note"><strong>自动尺寸</strong><span>使用模型默认尺寸，或由支持自动尺寸的模型自行决定。</span></div></div>` : ''}
+            ${scope === 'preset' ? `<div class="size-picker-pane size-picker-preset">
+                <div class="size-picker-list">
+                    ${ratios.map(([value, label, sub]) => `<button type="button" class="size-picker-option ${value === currentRatio ? 'active' : ''}" data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><small>${escapeHtml(sub)}</small></button>`).join('')}
+                </div>
+                <div class="size-picker-list">
+                    ${options.filter(v => v !== 'auto').map(value => `<button type="button" class="size-picker-option ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}"><span>${value.toUpperCase()}</span><small>${escapeHtml(apiImageSize(currentRatio, value, currentCustomRatio, '') || '')}</small></button>`).join('')}
+                </div>
+            </div>` : ''}
+            ${scope === 'custom' ? `<div class="size-picker-pane size-picker-custom">
+                <div class="size-custom-box">
+                    <div class="size-custom-title">自定义分辨率</div>
+                    <div class="size-custom-row"><input type="number" data-param="${wKey}" value="${escapeHtml(settings[wKey] || '')}" placeholder="宽度"><span>×</span><input type="number" data-param="${hKey}" value="${escapeHtml(settings[hKey] || '')}" placeholder="高度"></div>
+                </div>
+            </div>` : ''}
         </div>
     </div>`;
 }
@@ -2525,14 +3636,46 @@ function rhFieldIndexes(fields){
     });
     return map;
 }
-async function ensureRunningHubWorkflow(workflowId){
+async function ensureRunningHubWorkflow(workflowId, options={}){
     workflowId = String(workflowId || '').trim();
     if(!workflowId) return null;
     if(runningHubWorkflowCache[workflowId]) return runningHubWorkflowCache[workflowId];
     const res = await fetch(`/api/runninghub/workflows/${encodeURIComponent(workflowId)}`);
     if(!res.ok){
-        delete runningHubWorkflowCache[workflowId];
-        return null;
+        if(options.fetchRemote !== true) {
+            delete runningHubWorkflowCache[workflowId];
+            return null;
+        }
+        const entry = runningHubEntries('workflow').find(item => runningHubEntryId(item, 'workflow') === workflowId);
+        const remoteRes = await fetch('/api/runninghub/workflows/fetch', {
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({
+                workflowId,
+                title:runningHubEntryLabel(entry, 'workflow') || workflowId,
+                description:entry?.note || ''
+            })
+        }).catch(() => null);
+        if(!remoteRes?.ok){
+            delete runningHubWorkflowCache[workflowId];
+            return null;
+        }
+        const remoteData = await remoteRes.json().catch(() => null);
+        const fetched = remoteData?.data;
+        if(!fetched || !Array.isArray(fetched.fields)){
+            delete runningHubWorkflowCache[workflowId];
+            return null;
+        }
+        runningHubWorkflowCache[workflowId] = {
+            workflowId,
+            title:fetched.title || runningHubEntryLabel(entry, 'workflow') || workflowId,
+            description:fetched.description || entry?.note || '',
+            fields:fetched.fields || [],
+            workflowJson:fetched.workflowJson || {},
+            optionalImageMode:entry?.optionalImageMode || 'prune-workflow',
+            raw:fetched.raw || {}
+        };
+        return runningHubWorkflowCache[workflowId];
     }
     const data = await res.json();
     runningHubWorkflowCache[workflowId] = data.workflow || null;
@@ -2541,6 +3684,15 @@ async function ensureRunningHubWorkflow(workflowId){
 async function currentRunningHubWorkflowConfig(sourceSettings=settings){
     const ref = selectedRunningHubRef(sourceSettings);
     if(ref?.kind !== 'workflow') return null;
+    if(Array.isArray(sourceSettings?.rhFields) && sourceSettings.rhFields.length){
+        return {
+            ...(ref.entry || {}),
+            workflowId:ref.id,
+            fields:sourceSettings.rhFields,
+            optionalImageMode:sourceSettings.rhOptionalImageMode || ref.entry?.optionalImageMode || 'prune-workflow',
+            workflowJson:rhWorkflowJsonFromSources(sourceSettings.rhWorkflowJson, ref.entry?.workflowJson, ref.entry?.raw?.workflowJson, ref.entry?.raw?.prompt)
+        };
+    }
     const cached = await ensureRunningHubWorkflow(ref.id).catch(() => null);
     return {
         ...(ref.entry || {}),
@@ -2751,27 +3903,58 @@ function rhPruneWorkflowForMissingFields(workflowJson, missingFields){
     });
     return workflow;
 }
+function rhApplyNodeInfoListToWorkflow(workflowJson, nodeInfoList){
+    if(!workflowJson || typeof workflowJson !== 'object' || !Object.keys(workflowJson).length) return null;
+    const workflow = JSON.parse(JSON.stringify(workflowJson));
+    (nodeInfoList || []).forEach(item => {
+        const node = workflow[String(item?.nodeId || '')];
+        if(!node?.inputs || typeof node.inputs !== 'object') return;
+        const fieldName = String(item?.fieldName || '');
+        if(!fieldName || !Object.prototype.hasOwnProperty.call(node.inputs, fieldName)) return;
+        node.inputs[fieldName] = item.fieldValue;
+    });
+    return workflow;
+}
+function rhLooksLikeComplexDefault(field){
+    const text = rhDefaultValue(field).trim();
+    if(!/^[{[]/.test(text)) return false;
+    try {
+        const parsed = JSON.parse(text);
+        return parsed && typeof parsed === 'object';
+    } catch(e) {
+        return false;
+    }
+}
 async function rhBuildWorkflowRequestExtras(media, nodeInfoList, sourceSettings=settings){
     const config = await currentRunningHubWorkflowConfig(sourceSettings);
-    if(!config || (config.optionalImageMode || 'prune-workflow') !== 'prune-workflow') return {};
+    if(!config) return {};
     const fields = rhActiveFields(sourceSettings);
+    if((config.optionalImageMode || 'prune-workflow') !== 'prune-workflow'){
+        const workflow = rhApplyNodeInfoListToWorkflow(config.workflowJson || {}, nodeInfoList);
+        return workflow ? {workflow} : {};
+    }
     const indexes = rhFieldIndexes(fields);
     const missingOptional = [];
     for(const field of fields){
-        if(rhFieldKind(field) !== 'image') continue;
+        const kind = rhFieldKind(field);
+        if(!['image','video','audio'].includes(kind)) continue;
         const key = rhParamKey(field.nodeId, field.fieldName);
         const idx = indexes[key] || 0;
-        const hasInput = Boolean(media.image?.[idx]?.url);
-        if(field.required === true && !hasInput) throw new Error(`RunningHub 工作流缺少必选图片：${rhRequiredLabel(field)}`);
+        const hasInput = Boolean(media[kind]?.[idx]?.url);
+        const kindLabel = kind === 'image' ? '图片' : kind === 'video' ? '视频' : '音频';
+        if(field.required === true && !hasInput) throw new Error(`RunningHub 工作流缺少必选${kindLabel}：${rhRequiredLabel(field)}`);
         if(field.required !== true && !hasInput) missingOptional.push(field);
     }
-    if(!missingOptional.length) return {};
+    if(!missingOptional.length){
+        const workflow = rhApplyNodeInfoListToWorkflow(config.workflowJson || {}, nodeInfoList);
+        return workflow ? {workflow} : {};
+    }
     missingOptional.forEach(field => {
         const key = rhParamKey(field.nodeId, field.fieldName);
         const idx = nodeInfoList.findIndex(item => rhParamKey(item.nodeId, item.fieldName) === key);
         if(idx >= 0) nodeInfoList.splice(idx, 1);
     });
-    const workflow = rhPruneWorkflowForMissingFields(config.workflowJson || {}, missingOptional);
+    const workflow = rhApplyNodeInfoListToWorkflow(rhPruneWorkflowForMissingFields(config.workflowJson || {}, missingOptional), nodeInfoList);
     return workflow ? {workflow} : {};
 }
 async function rhUploadValueIfNeeded(value, sourceSettings=settings){
@@ -2792,13 +3975,15 @@ async function rhBuildNodeInfoList(media, sourceSettings=settings, randomValues=
     const result = [];
     const indexes = rhFieldIndexes(fields);
     const mode = rhCurrentKind(sourceSettings);
+    const explicitParams = sourceSettings?.rhParams || {};
     for(const field of fields){
         const kind = rhFieldKind(field);
         const key = rhParamKey(field.nodeId, field.fieldName);
         if(mode === 'workflow' && field.sourceFromUpstream === false && !['image','video','audio'].includes(kind)) continue;
-        if(mode === 'workflow' && kind === 'image'){
+        if(mode === 'workflow' && !Object.prototype.hasOwnProperty.call(explicitParams, key) && rhLooksLikeComplexDefault(field) && !['image','video','audio'].includes(kind) && rhFieldRole(field) !== 'prompt') continue;
+        if(mode === 'workflow' && ['image','video','audio'].includes(kind)){
             const idx = indexes[key] || 0;
-            if(field.required !== true && !media.image?.[idx]?.url) continue;
+            if(field.required !== true && !media[kind]?.[idx]?.url) continue;
         }
         let value = rhParamValue(field, media, sourceSettings, fields, randomValues);
         if(rhFieldRole(field) === 'prompt' && !String(value || '').trim()) value = rhDefaultValue(field);
@@ -2888,10 +4073,9 @@ function smartComfyRandomValue(field){
 }
 function setDynamicSetting(key, value){
     const numericKeys = new Set(['count','width','height','videoDuration','enhanceStrength','enhanceUpscaleRes','editUpscaleRes','customRatioWidth','customRatioHeight','customWidth','customHeight','msCustomRatioWidth','msCustomRatioHeight','msCustomWidth','msCustomHeight']);
-    const layoutKeys = new Set(['provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoProvider','videoModel','videoAspect','videoResolution','comfyMode','comfyWorkflow','quality','count','enhanceUpscaleRes','editUpscaleRes','rhConfigKey','rhPayment','rhInstanceType']);
+    const layoutKeys = new Set(['provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoProvider','videoModel','videoAspect','videoResolution','comfyMode','comfyWorkflow','quality','count','enhanceUpscaleRes','editUpscaleRes','jimengUpscaleRes','rhConfigKey','rhPayment','rhInstanceType']);
     settings[key] = numericKeys.has(key) && value !== '' ? Number(value) : value;
     if(key === 'provider_id') settings.model = '';
-    if(key === 'model' && settings.resolution !== 'custom') settings.resolution = defaultSmartApiResolution(settings.model);
     if(key === 'videoProvider') settings.videoModel = '';
     if(key === 'videoMultimodal') settings._videoMultimodalUserSet = true;
     if(key === 'videoMultimodal' && settings.videoMultimodal) settings.videoUseFrameRoles = false;
@@ -2907,10 +4091,22 @@ function setDynamicSetting(key, value){
         else if(!settings.msRatio) settings.msRatio = 'square';
     }
     if(key === 'msRatio') applySourceRatioToSettings('ms');
-    if(key === 'customRatioWidth' || key === 'customRatioHeight') settings.customRatio = settings.customRatioWidth && settings.customRatioHeight ? `${settings.customRatioWidth}:${settings.customRatioHeight}` : '';
-    if(key === 'msCustomRatioWidth' || key === 'msCustomRatioHeight') settings.msCustomRatio = settings.msCustomRatioWidth && settings.msCustomRatioHeight ? `${settings.msCustomRatioWidth}:${settings.msCustomRatioHeight}` : '';
-    if(key === 'customWidth' || key === 'customHeight') settings.customSize = settings.customWidth && settings.customHeight ? `${settings.customWidth}x${settings.customHeight}` : '';
-    if(key === 'msCustomWidth' || key === 'msCustomHeight') settings.msCustomSize = settings.msCustomWidth && settings.msCustomHeight ? `${settings.msCustomWidth}x${settings.msCustomHeight}` : '';
+    if(key === 'customRatioWidth' || key === 'customRatioHeight'){
+        settings.customRatio = settings.customRatioWidth && settings.customRatioHeight ? `${settings.customRatioWidth}:${settings.customRatioHeight}` : '';
+        settings.ratio = 'custom';
+    }
+    if(key === 'msCustomRatioWidth' || key === 'msCustomRatioHeight'){
+        settings.msCustomRatio = settings.msCustomRatioWidth && settings.msCustomRatioHeight ? `${settings.msCustomRatioWidth}:${settings.msCustomRatioHeight}` : '';
+        settings.msRatio = 'custom';
+    }
+    if(key === 'customWidth' || key === 'customHeight'){
+        settings.customSize = settings.customWidth && settings.customHeight ? `${settings.customWidth}x${settings.customHeight}` : '';
+        settings.resolution = 'custom';
+    }
+    if(key === 'msCustomWidth' || key === 'msCustomHeight'){
+        settings.msCustomSize = settings.msCustomWidth && settings.msCustomHeight ? `${settings.msCustomWidth}x${settings.msCustomHeight}` : '';
+        settings.msResolution = 'custom';
+    }
     const sizeKeys = new Set(['resolution','ratio','customRatio','customRatioWidth','customRatioHeight','customWidth','customHeight','customSize']);
     const unlockOutpaintSize = settings.outpaintResolutionLocked && sizeKeys.has(key);
     if(unlockOutpaintSize){
@@ -2932,9 +4128,18 @@ function setDynamicSetting(key, value){
     scheduleSave();
 }
 function closeAllSmartPopovers(){
-    document.querySelectorAll('.smart-control.pinned').forEach(c => c.classList.remove('pinned'));
+    document.querySelectorAll('.smart-control.pinned, .smart-control.interacting').forEach(c => c.classList.remove('pinned', 'interacting'));
+}
+// 悬浮打开弹层后点了里面的参数：标记 interacting，让它熬过重渲染不收起；鼠标真正离开该控件时才关闭。
+function markControlInteracting(el){
+    const ctrl = el?.closest?.('.smart-control');
+    if(ctrl && !ctrl.classList.contains('pinned')) ctrl.classList.add('interacting');
 }
 function bindDynamicParams(){
+    dynamicParams.querySelectorAll('.smart-control').forEach(ctrl => {
+        // 悬浮态的多选：鼠标移出整个控件（含上方弹层，弹层是 DOM 子节点）才解除，途中点参数不收起。
+        ctrl.onmouseleave = () => ctrl.classList.remove('interacting');
+    });
     dynamicParams.querySelectorAll('.smart-control > .smart-pill').forEach(pill => {
         pill.onclick = event => {
             event.preventDefault();
@@ -2949,8 +4154,35 @@ function bindDynamicParams(){
         btn.onclick = event => {
             event.preventDefault();
             event.stopPropagation();
+            markControlInteracting(btn);
             setDynamicSetting(btn.dataset.smartParam, btn.dataset.smartValue);
             if(btn.dataset.smartParam === 'videoDuration') renderDynamicParams();
+        };
+    });
+    dynamicParams.querySelectorAll('[data-size-scope]').forEach(btn => {
+        btn.onclick = event => {
+            event.preventDefault();
+            event.stopPropagation();
+            markControlInteracting(btn);
+            const prefix = btn.dataset.sizePrefix || '';
+            const scope = btn.dataset.sizeScope;
+            const resKey = prefix ? `${prefix}Resolution` : 'resolution';
+            const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
+            const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
+            if(scope === 'auto'){
+                if(!allowAuto) return;
+                settings[resKey] = 'auto';
+                if(!settings[ratioKey]) settings[ratioKey] = 'square';
+            } else if(scope === 'custom'){
+                settings[resKey] = 'custom';
+            } else {
+                settings[resKey] = ['1k','2k','4k'].includes(settings[resKey]) ? settings[resKey] : sizePickerDefaultResolution(prefix);
+                if(!settings[ratioKey] || settings[ratioKey] === 'custom') settings[ratioKey] = 'square';
+            }
+            persistActiveSmartSettings();
+            rememberRecentSmartSettings(settings, activeSettingsSubject());
+            renderDynamicParams();
+            scheduleSave();
         };
     });
     dynamicParams.querySelectorAll('[data-param]').forEach(input => {
@@ -3962,6 +5194,7 @@ const smartClientId = `canvas_smart_${Math.random().toString(36).slice(2, 10)}${
 let canvasSyncInFlight = false;
 let canvasSyncTimer = null;
 let canvasMetaPollTimer = null;
+let connectionLayerRaf = 0;
 function mergeSmartImageLists(localImgs, remoteImgs){
     const out = [];
     const seen = new Set();
@@ -3980,19 +5213,168 @@ function mergeSmartImageLists(localImgs, remoteImgs){
     return out;
 }
 function smartNodeInFlight(node){
+    if(smartNodeHasCompletedResult(node)) return false;
     return Boolean(node && (node.running || node.pending || node.queued || node.jimengPending || smartPendingTasks(node).length));
+}
+function smartNodeHasDisplayResult(node){
+    return Boolean((node?.images || []).some(img => img?.url && !img.loopInputPreview));
+}
+function smartNodeHasCompletedResult(node){
+    if(!smartNodeHasDisplayResult(node)) return false;
+    if(node?.runFinishedAt) return true;
+    return !node?.jimengPending && !smartPendingTasks(node).length && !Number(node?.pending || 0) && !node?.queued;
+}
+function liveSmartNode(node){
+    if(!node?.id) return node;
+    return nodes.find(n => n.id === node.id) || node;
+}
+function clearSmartNodeBusyState(node){
+    if(!node) return node;
+    smartNodeRunTokens.delete(node.id);
+    node.running = false;
+    node.pending = 0;
+    node.queued = false;
+    delete node.jimengPending;
+    delete node.pendingTasks;
+    return node;
+}
+function markSmartNodeComplete(node, meta=null){
+    if(!node) return node;
+    const keepHidden = node.runTimerHidden === true;
+    clearSmartNodeBusyState(node);
+    node.runFinishedAt = Number(node.runFinishedAt || 0) || nowMs();
+    if(!node.runStartedAt) node.runStartedAt = meta?.createdAt || node.runFinishedAt;
+    node.runElapsedMs = Math.max(0, Number(node.runFinishedAt || nowMs()) - Number(node.runStartedAt || node.runFinishedAt || nowMs()));
+    node.runTimerHidden = meta?.hideTimer === true || keepHidden;
+    return node;
+}
+function completedDownstreamOutputForNode(sourceNode){
+    if(!sourceNode?.id) return null;
+    const startedAt = Number(sourceNode.runStartedAt || 0);
+    return downstreamImageTargetsFor(sourceNode).find(target => {
+        if(!smartNodeHasCompletedResult(target)) return false;
+        if(target.sourceNodeId && target.sourceNodeId !== sourceNode.id) return false;
+        const finishedAt = Number(target.runFinishedAt || 0);
+        return !startedAt || !finishedAt || finishedAt >= startedAt;
+    }) || null;
+}
+function clearSourceBusyStateIfDownstreamDone(sourceNode, options={}){
+    if(!sourceNode || !smartNodeInFlight(sourceNode)) return false;
+    if(sourceNode.jimengPending || smartPendingTasks(sourceNode).length) return false;
+    if(!completedDownstreamOutputForNode(sourceNode)) return false;
+    clearSmartNodeBusyState(sourceNode);
+    if(!sourceNode.runFinishedAt){
+        sourceNode.runFinishedAt = nowMs();
+        if(!sourceNode.runStartedAt) sourceNode.runStartedAt = sourceNode.runFinishedAt;
+        sourceNode.runElapsedMs = Math.max(0, sourceNode.runFinishedAt - Number(sourceNode.runStartedAt || sourceNode.runFinishedAt));
+        sourceNode.runTimerHidden = options.hideTimer === true || sourceNode.runTimerHidden === true;
+    }
+    return true;
+}
+function clearCompletedSourceBusyStates(){
+    let changed = false;
+    (nodes || []).forEach(node => {
+        if(clearSourceBusyStateIfDownstreamDone(node)) changed = true;
+    });
+    return changed;
+}
+function hideCompletedRunTimers(){
+    let changed = false;
+    (nodes || []).forEach(node => {
+        if(!node || node.type === 'smart-prompt') return;
+        if(node.pending || node.running || node.jimengPending || !node.runFinishedAt || node.runTimerHidden) return;
+        node.runTimerHidden = true;
+        changed = true;
+    });
+    return changed;
+}
+function clearCompletedNodeBusyStates(){
+    let changed = false;
+    (nodes || []).forEach(node => {
+        if(!node || !smartNodeHasCompletedResult(node) || !smartNodeInFlight(node)) return;
+        markSmartNodeComplete(node);
+        changed = true;
+    });
+    if(clearCompletedSourceBusyStates()) changed = true;
+    return changed;
+}
+function usedCanvasOutputUrls(){
+    const used = new Set();
+    (nodes || []).forEach(node => (node.images || []).forEach(img => {
+        if(img?.url && !img.loopInputPreview) used.add(img.url);
+    }));
+    return used;
+}
+function successfulRecentComfyLogOutputs(sourceNodeId='', withinMs=30 * 60 * 1000){
+    const cutoff = Date.now() - withinMs;
+    const logs = (canvas?.logs || [])
+        .filter(log => log && log.status === 'success' && Number(log.createdAt || 0) >= cutoff)
+        .filter(log => log.request?.workflow_json || String(log.platform || '').toLowerCase().includes('comfy'))
+        .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+    const scoped = sourceNodeId ? logs.filter(log => log.nodeId === sourceNodeId) : logs;
+    const usable = scoped.length ? scoped : logs.filter(log => !log.nodeId);
+    return usable.flatMap(log => (log.outputs || []).map(url => ({url, createdAt:log.createdAt, nodeId:log.nodeId}))).filter(item => item.url);
+}
+function recoverStuckLoopOutputsFromLogs(){
+    const used = usedCanvasOutputUrls();
+    let changed = false;
+    const slots = (nodes || [])
+        .filter(node => node && isSmartImageNode(node) && !isHistoryGroupNode(node))
+        .filter(node => (node.loopSourceId || node.loopRootId || Number.isFinite(Number(node.loopSlotIndex))) && !smartNodeHasDisplayResult(node))
+        .filter(node => (node.pending || node.running || node.queued) && !smartPendingTasks(node).length)
+        .sort((a, b) => (Number(a.loopSlotIndex || 0) - Number(b.loopSlotIndex || 0)) || (Number(a.y || 0) - Number(b.y || 0)));
+    slots.forEach(slot => {
+        const sourceId = slot.loopRootId || slot.sourceNodeId || '';
+        const output = successfulRecentComfyLogOutputs(sourceId).find(item => !used.has(item.url));
+        if(!output) return;
+        const kind = mediaKindForUrls([output.url], 'image');
+        const ext = kind === 'video' ? 'mp4' : kind === 'audio' ? 'mp3' : kind === 'text' ? 'txt' : 'png';
+        slot.images = [stripImageGenerationMeta({url:output.url, name:`comfy-recovered-${Number(slot.loopSlotIndex || 0) + 1}.${ext}`, kind, generatedResult:true})];
+        markSmartNodeComplete(slot);
+        if(kind) slot.outputKind = kind;
+        slot.title = slot.title || 'Image';
+        slot.scale = mediaNodeDefaultScale(slot);
+        delete slot.w;
+        delete slot.h;
+        used.add(output.url);
+        changed = true;
+        clearSourceBusyStateIfDownstreamDone(nodes.find(n => n.id === sourceId));
+    });
+    return changed;
+}
+function completeSmartNodeWithImages(node, images){
+    const copy = {...node, images};
+    if(smartNodeHasDisplayResult(copy)) markSmartNodeComplete(copy);
+    return copy;
 }
 function syncRunButtonState(node=selectedNode()){
     if(!runBtn) return;
-    runBtn.disabled = !isSmartImageNode(node) || smartCascadeAnyRunning() || smartNodeInFlight(node);
+    // 只在“当前选中节点自己”忙时禁用运行：节点正在生成/排队，或它本身是正在跑的循环。
+    // 不再因为“画布上有任意循环/级联在跑”就全局禁用——跑循环时仍可对其他节点点生成。
+    runBtn.disabled = !isSmartRunnableNode(node) || smartNodeInFlight(node) || smartCascadeIsLoopRunning(node?.id);
 }
 function mergeSmartNode(local, remote){
+    const images = mergeSmartImageLists(local.images, remote.images);
+    const localDone = smartNodeHasCompletedResult(local);
+    const remoteDone = smartNodeHasCompletedResult(remote);
+    const localBusy = smartNodeInFlight(local);
+    const remoteBusy = smartNodeInFlight(remote);
+    if(localDone && remoteBusy && !remoteDone) return completeSmartNodeWithImages(local, images);
+    if(remoteDone && localBusy && !localDone) return completeSmartNodeWithImages(remote, images);
+    if(localDone && remoteDone){
+        const localFinished = Number(local.runFinishedAt || 0);
+        const remoteFinished = Number(remote.runFinishedAt || 0);
+        return completeSmartNodeWithImages(remoteFinished >= localFinished ? remote : local, images);
+    }
     // 本地正在生成/排队的节点完全以本地为准，只把对方可能多出来的图并进来，绝不被对方旧状态冲掉
     if(smartNodeInFlight(local)){
-        return {...local, images:mergeSmartImageLists(local.images, remote.images)};
+        return {...local, images};
     }
     // 否则以对方（最新保存方）的布局/标题/设置为基底，但图片取并集——双方生成结果都不丢
-    return {...remote, images:mergeSmartImageLists(local.images, remote.images)};
+    const merged = {...remote, images};
+    return smartNodeHasDisplayResult(merged) && (merged.pending || merged.queued || smartPendingTasks(merged).length)
+        ? completeSmartNodeWithImages(merged, images)
+        : merged;
 }
 function mergeSmartNodeLists(localNodes, remoteNodes){
     const localById = new Map((localNodes || []).map(n => [n.id, n]));
@@ -4028,6 +5410,8 @@ function applyMergedServerCanvas(serverCanvas){
     const nodeIds = new Set(mergedNodes.map(n => n.id));
     nodes = mergedNodes;
     canvas.connections = mergeSmartConnections(canvas.connections, serverCanvas.connections, nodeIds);
+    const cleanedState = clearCompletedNodeBusyStates();
+    const recoveredLoopOutputs = recoverStuckLoopOutputsFromLogs();
     canvas.updated_at = Number(serverCanvas.updated_at || canvas.updated_at || 0);
     if(canvas.title !== serverCanvas.title && serverCanvas.title){
         canvas.title = serverCanvas.title;
@@ -4035,7 +5419,8 @@ function applyMergedServerCanvas(serverCanvas){
         if(titleEl) titleEl.textContent = canvas.title;
     }
     render();
-    if(typeof refreshConnectionLayer === 'function') refreshConnectionLayer();
+    if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
+    if(cleanedState || recoveredLoopOutputs) scheduleSave();
     resumeSmartPendingTasks();
     resumeJimengPendingNodes();
     return true;
@@ -4164,8 +5549,9 @@ function assetMediaKind(item){
     return 'image';
 }
 function assetNodeImageFromItem(item, fallbackName='asset'){
+    const url = item?.url || item?.local_url || item?.source_url || item?.sourceUrl || item?.preview || item?.thumbnail || item?.thumb || '';
     const image = {
-        url:item?.url || '',
+        url,
         name:item?.name || fallbackName,
         kind:item?.kind || assetMediaKind(item)
     };
@@ -4178,7 +5564,7 @@ function assetThumbHtml(item){
     const thumb = item.thumbnail || item.thumb || item.preview || item.url || '';
     const kind = assetMediaKind(item);
     if(kind === 'video'){
-        return `<div class="asset-thumb-wrap">${smartVideoPreviewHtml(item, 512, 'class="asset-thumb" alt=""')}<span class="asset-video-badge"><i data-lucide="film"></i>VIDEO</span></div>`;
+        return `<div class="asset-thumb-wrap">${smartVideoPreviewHtml(item, 256, 'class="asset-thumb" loading="lazy" decoding="async" alt=""')}<span class="asset-video-badge"><i data-lucide="film"></i>VIDEO</span></div>`;
     }
     if(kind === 'audio'){
         return `<div class="asset-thumb-wrap media-thumb audio-thumb asset-thumb"><i data-lucide="file-audio"></i><span>${escapeHtml(item.name || 'Audio')}</span></div>`;
@@ -4186,7 +5572,8 @@ function assetThumbHtml(item){
     if(kind === 'workflow'){
         return `<div class="asset-thumb-wrap media-thumb workflow-thumb asset-thumb"><i data-lucide="workflow"></i><span>${escapeHtml(item.name || 'Workflow')}</span></div>`;
     }
-    return smartPreviewImgHtml({...item, url:thumb}, 512, 'class="asset-thumb" alt=""');
+    // 网格缩略图用较小尺寸 + 懒加载/异步解码：素材多时滚动不再一次性加载解码全部图片。
+    return smartPreviewImgHtml({...item, url:thumb}, 256, 'class="asset-thumb" loading="lazy" decoding="async" alt=""');
 }
 function renderAssetLibrary(){
     if(!assetPanel || !assetGrid || !assetCategorySelect) return;
@@ -4277,6 +5664,7 @@ function openAssetNameDialog({title='', value='', placeholder='', cancelValue=''
         };
     });
 }
+let assetHoverTimer = 0;
 function positionAssetHoverPreview(event){
     if(!assetHoverPreview || assetHoverPreview.hidden || assetHoverPreview.style.display === 'none') return;
     const pad = 14;
@@ -4313,7 +5701,10 @@ function showAssetHoverPreview(event, item){
         media.src = item.url;
         media.play?.().catch(() => {});
     } else {
-        media.src = item.url;
+        // 用预览代理（缩放图）而非原图，悬浮预览更快、不卡。
+        media.loading = 'lazy';
+        media.decoding = 'async';
+        media.src = smartMediaPreviewUrl(item, 768);
         media.alt = 'asset preview';
     }
     name.textContent = item.name || 'asset';
@@ -4414,15 +5805,33 @@ function beginAssetInlineRename(assetId){
 function bindAssetItemEvents(){
     assetGrid.querySelectorAll('.asset-item').forEach(el => {
         const thumb = el.querySelector('.asset-thumb');
-        thumb?.addEventListener('mouseenter', e => showAssetHoverPreview(e, {url:el.dataset.url, name:el.dataset.name, kind:el.dataset.kind}));
+        // 悬浮预览延迟显示：滚动时缩略图会从光标下快速划过、连发 mouseenter，立即加载大图会卡。延迟后只在
+        // 光标真正停留时才加载预览，滚动划过不触发。
+        thumb?.addEventListener('mouseenter', e => {
+            clearTimeout(assetHoverTimer);
+            const data = {url:el.dataset.url, name:el.dataset.name, kind:el.dataset.kind};
+            const cx = e.clientX, cy = e.clientY;
+            assetHoverTimer = setTimeout(() => showAssetHoverPreview({clientX:cx, clientY:cy}, data), 160);
+        });
         thumb?.addEventListener('mousemove', e => positionAssetHoverPreview(e));
-        thumb?.addEventListener('mouseleave', hideAssetHoverPreview);
+        thumb?.addEventListener('mouseleave', () => { clearTimeout(assetHoverTimer); hideAssetHoverPreview(); });
         el.addEventListener('dragstart', e => {
             hideAssetHoverPreview();
             e.dataTransfer.effectAllowed = 'copy';
             const item = (activeAssetCategory()?.items || []).find(x => x.id === el.dataset.assetId);
-            e.dataTransfer.setData('application/x-smart-asset', JSON.stringify(assetNodeImageFromItem(item || {url:el.dataset.url, name:el.dataset.name, kind:el.dataset.kind})));
-            e.dataTransfer.setData('text/plain', el.dataset.url || '');
+            const asset = assetNodeImageFromItem(item || {url:el.dataset.url, name:el.dataset.name, kind:el.dataset.kind});
+            e.dataTransfer.setData('application/x-smart-asset', JSON.stringify(asset));
+            e.dataTransfer.setData('text/plain', asset.url || el.dataset.url || '');
+        });
+        el.addEventListener('dblclick', e => {
+            const node = selectedNode();
+            if(node?.type !== 'smart-minimax') return;
+            e.preventDefault();
+            e.stopPropagation();
+            hideAssetHoverPreview();
+            const item = (activeAssetCategory()?.items || []).find(x => x.id === el.dataset.assetId);
+            const asset = assetNodeImageFromItem(item || {url:el.dataset.url, name:el.dataset.name, kind:el.dataset.kind});
+            addAssetToSelectedMinimaxRefs(asset);
         });
     });
     assetGrid.querySelectorAll('[data-rename-asset]').forEach(btn => {
@@ -4566,6 +5975,22 @@ function canvasImageDragPayload(node, index=0){
     if(!img?.url) return null;
     return {url:img.url, name:img.name || node.title || 'image'};
 }
+// 迁移旧数据：早期把图片节点作为成员（items[]）放进分组的画布，统一把这些图片吸收进 group.images，
+// 让它们显示为卡片内的缩略图网格（新模型）。一次性、幂等。
+function migrateSmartGroupImageMembers(){
+    let changed = false;
+    nodes.filter(isSmartGroupNode).forEach(group => {
+        const imageMemberIds = (Array.isArray(group.items) ? group.items : [])
+            .map(id => nodes.find(n => n.id === id))
+            .filter(m => m && isSmartImageNode(m) && (m.images || []).some(img => img?.url))
+            .map(m => m.id);
+        imageMemberIds.forEach(id => {
+            const member = nodes.find(n => n.id === id);
+            if(member && absorbImageNodeIntoSmartGroup(group, member)) changed = true;
+        });
+    });
+    return changed;
+}
 async function loadCanvas(){
     if(!canvasId) return;
     try {
@@ -4573,20 +5998,28 @@ async function loadCanvas(){
         if(!res.ok) return;
         const data = await res.json();
         canvas = data.canvas;
+        rememberCanvasListProject(canvas.project || 'default');
         canvasUsesConnections = Object.prototype.hasOwnProperty.call(canvas || {}, 'connections');
         document.title = canvas.title || tr('canvas.smartCanvas');
         document.getElementById('smartTitle').textContent = canvas.title || tr('canvas.smartCanvas');
         nodes = (Array.isArray(canvas.nodes) ? canvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean);
+        migrateSmartGroupImageMembers();
+        canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
         nodes.forEach(n => {
+            if(n.type === 'smart-minimax') n.timelinePlaying = false;
             const pendingTasks = smartPendingTasks(n);
             if(pendingTasks.length){
                 n.pending = Math.max(pendingTasks.length, Number(n.pending || 0) || pendingTasks.length);
                 n.running = false;
-            } else if(n.pending){
-                n.pending = 0;
+            } else if(smartNodeHasDisplayResult(n)){
+                markSmartNodeComplete(n, {hideTimer:true});
+            } else if(n.pending || n.queued){
+                clearSmartNodeBusyState(n);
             }
         });
-        canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
+        const cleanedCompletedState = clearCompletedNodeBusyStates();
+        const recoveredLoopOutputs = recoverStuckLoopOutputsFromLogs();
+        const hiddenCompletedTimers = hideCompletedRunTimers();
         const cleanedDetachedInputs = cleanupDetachedRunInputRefs();
         viewport = {...viewport, ...(canvas.viewport || {})};
         viewport.scale = safeScale(viewport.scale);
@@ -4602,7 +6035,7 @@ async function loadCanvas(){
         updateProviderModels();
         applyViewport();
         render();
-        if(cleanedDetachedInputs) scheduleSave();
+        if(cleanedDetachedInputs || cleanedCompletedState || recoveredLoopOutputs || hiddenCompletedTimers) scheduleSave();
         resumeSmartPendingTasks();
         resumeJimengPendingNodes();
         startCanvasMetaPoll();
@@ -4696,9 +6129,11 @@ function createPromptNode(x, y, options={}){
         x,
         y,
         w:316,
-        h:194,
+        h:240,
         title:'Prompt',
         text:'',
+        promptSeparator:';',
+        promptSplitEnabled:false,
         llmEnabled:false,
         llmProvider:providerId,
         llmModel:resolveChatModel('', providerId),
@@ -4722,6 +6157,54 @@ function createLoopNode(x, y, options={}){
     scheduleSave();
     return node;
 }
+function createMinimaxNode(x, y, options={}){
+    if(!options.skipUndo) pushUndo();
+    const duration = 8;
+    const node = {
+        id:uid('minimax'),
+        type:'smart-minimax',
+        x,
+        y,
+        w:1040,
+        h:640,
+        title:'MiniMax H3',
+        workflow:'MiniMax_H3.json',
+        minimaxEngine:SMART_MINIMAX_DEFAULT_ENGINE,
+        minimaxRunningHubWorkflowId:'',
+        duration,
+        aspectRatio:'16:9 (Widescreen)',
+        megapixels:0.4,
+        promptDraftText:'',
+        refs:{image:[], video:[], audio:[]},
+        materials:[],
+        segments:[{id:uid('seg'), start:0, duration, prompt:'', refs:{image:[], video:[], audio:[]}, refItems:[], trimIn:0, trimOut:duration, result:null, results:[]}],
+        selectedSegmentId:'',
+        playhead:0,
+        timelineZoom:1,
+        minimaxPreviewH:190,
+        minimaxVideoTrackH:70,
+        minimaxRefLaneH:42,
+        minimaxMuted:false,
+        timelinePlaying:false,
+        running:false,
+        created_at:Date.now()
+    };
+    smartMinimaxEnsureSegment(node);
+    nodes.push(node);
+    if(options.select !== false) selectedId = node.id;
+    render();
+    scheduleSave();
+    return node;
+}
+function createSmartGroupNode(x, y, options={}){
+    if(!options.skipUndo) pushUndo();
+    const node = {id:uid('group'), type:'smart-group', x, y, w:SMART_GROUP_DEFAULT_WIDTH, h:SMART_GROUP_DEFAULT_HEIGHT, title:'智能分组', items:[], created_at:Date.now()};
+    nodes.push(node);
+    if(options.select !== false) selectedId = node.id;
+    render();
+    scheduleSave();
+    return node;
+}
 function cloneSmartNode(node, dx=0, dy=0){
     const copy = JSON.parse(JSON.stringify(node));
     copy.id = uid(
@@ -4729,16 +6212,16 @@ function cloneSmartNode(node, dx=0, dy=0){
             ? 'prompt'
             : node.type === 'smart-loop'
             ? 'loop'
+            : node.type === 'smart-group'
+            ? 'group'
+            : node.type === 'smart-minimax'
+            ? 'minimax'
             : 'smart'
     );
     copy.x = (Number(node.x) || 0) + dx;
     copy.y = (Number(node.y) || 0) + dy;
-    copy.running = false;
-    copy.pending = 0;
-    delete copy.runStartedAt;
-    delete copy.runFinishedAt;
-    delete copy.runElapsedMs;
-    delete copy.runTimerHidden;
+    clearSmartNodeTransientRunState(copy, {clearRunHistory:true});
+    if(copy.type === 'smart-group') copy.title = copy.title || '智能分组';
     return copy;
 }
 function copySelectedNodes(){
@@ -4830,7 +6313,7 @@ function pasteAssetsFromInbox(){
     toast(`已粘贴 ${created.length} 个素材到画布`);
     return true;
 }
-function duplicateForAltDrag(node){
+function duplicateForAltDrag(node, preserveConnections=false){
     const ids = (isNodeSelected(node.id) ? selectedNodeIds() : [node.id]);
     const sourceNodes = ids.map(id => nodes.find(n => n.id === id)).filter(Boolean);
     if(!sourceNodes.length) return node;
@@ -4842,13 +6325,31 @@ function duplicateForAltDrag(node){
         return copy;
     });
     copies.forEach(copy => {
-        if(Array.isArray(copy.inputNodeIds)) copy.inputNodeIds = copy.inputNodeIds.map(id => idMap.get(id)).filter(Boolean);
-        if(copy.sourceNodeId) copy.sourceNodeId = idMap.get(copy.sourceNodeId) || '';
+        if(Array.isArray(copy.inputNodeIds)){
+            copy.inputNodeIds = preserveConnections
+                ? copy.inputNodeIds.map(id => idMap.get(id) || id).filter(Boolean)
+                : [];
+        }
+        if(copy.sourceNodeId) copy.sourceNodeId = preserveConnections ? (idMap.get(copy.sourceNodeId) || copy.sourceNodeId) : '';
     });
-    const idSet = new Set(sourceNodes.map(n => n.id));
-    const copiedConnections = (canvas.connections || []).filter(c => idSet.has(c.from) && idSet.has(c.to));
-    const newConnections = copiedConnections.map(conn => ({...conn, from:idMap.get(conn.from), to:idMap.get(conn.to)})).filter(conn => conn.from && conn.to && conn.from !== conn.to);
-    canvas.connections = [...(canvas.connections || []), ...newConnections];
+    if(preserveConnections){
+        const idSet = new Set(sourceNodes.map(n => n.id));
+        const newConnections = (canvas.connections || [])
+            .filter(conn => idSet.has(conn.to))
+            .map(conn => ({...conn, from:idMap.get(conn.from) || conn.from, to:idMap.get(conn.to) || conn.to}))
+            .filter(conn => conn.from && conn.to && conn.from !== conn.to);
+        const nextConnections = [...(canvas.connections || [])];
+        newConnections.forEach(conn => {
+            const kind = conn.kind || 'flow';
+            if(nextConnections.some(c => c.from === conn.from && c.to === conn.to && (c.kind || 'flow') === kind)) return;
+            nextConnections.push(conn);
+            const toNode = nodes.find(n => n.id === conn.to) || copies.find(n => n.id === conn.to);
+            if(toNode && (conn.kind || 'flow') === 'input'){
+                toNode.inputNodeIds = Array.from(new Set([...(toNode.inputNodeIds || []), conn.from]));
+            }
+        });
+        canvas.connections = nextConnections;
+    }
     nodes.push(...copies);
     selectedId = '';
     selectedIds = [];
@@ -4865,17 +6366,49 @@ function shellPoint(event){
 function renderConnections(){
     const conns = (canvas?.connections || []).map((conn, index) => ({...conn, index})).filter(c => nodes.some(n => n.id === c.from) && nodes.some(n => n.id === c.to));
     const cascadeKeys = cascadeConnectionKeys();
-    const paths = conns.map(conn => {
-        const fromNode = nodes.find(n => n.id === conn.from);
-        const toNode = nodes.find(n => n.id === conn.to);
-        const fr = nodeRect(fromNode), tr = nodeRect(toNode);
+    const activeCascadeCount = (smartCascadeRunPath?.states && Object.values(smartCascadeRunPath.states).filter(state => state && state !== 'done').length) || 0;
+    const reduceMotion = activeCascadeCount > 24;
+    const selectedConnIds = new Set(selectedNodeIds());
+    // 合并连线：同一来源连到同一分组的多个成员，合成一条到分组的连线（A→A1/A2/A3 显示为 A→分组），
+    // 减少“每张图都拖一条线”的杂乱。history 连线不合并。
+    const buckets = new Map();
+    const items = [];
+    conns.forEach(conn => {
         const kind = conn.kind || 'flow';
+        const fromScope = kind === 'history' ? '' : smartGroupScopeId(conn.from);
+        const toScope = kind === 'history' ? '' : smartGroupScopeId(conn.to);
+        // 同一分组内部的连线（成员↔成员、成员↔分组本体）属于内部关系，入组后隐藏，保持整洁。
+        if(fromScope && fromScope === toScope) return;
+        // 终点是某分组的成员：把同一来源连到该分组各成员的线合并成一条到分组的线。
+        const isMemberTarget = toScope && toScope !== conn.to;
+        if(isMemberTarget){
+            const key = `${conn.from}|${toScope}|${kind}`;
+            let b = buckets.get(key);
+            if(!b){ b = {merged:true, from:conn.from, toId:toScope, kind, indices:[], targets:[]}; buckets.set(key, b); items.push(b); }
+            b.indices.push(conn.index);
+            b.targets.push(conn.to);
+        } else {
+            items.push({merged:false, from:conn.from, toId:conn.to, kind, indices:[conn.index], targets:[conn.to]});
+        }
+    });
+    const paths = items.map(item => {
+        const fromNode = nodes.find(n => n.id === item.from);
+        const toNode = nodes.find(n => n.id === item.toId);
+        if(!fromNode || !toNode) return '';
+        const fr = nodeRect(fromNode), tr = nodeRect(toNode);
+        const kind = item.kind;
         const isHistory = kind === 'history';
-        const isInsertPreview = loopInsertPreview?.index === conn.index;
-        const edgeKey = `${conn.from}->${conn.to}`;
-        const cascadeState = smartCascadeEdgeState(edgeKey);
-        const isCascade = !isHistory && (cascadeKeys.has(edgeKey) || Boolean(cascadeState) || isInsertPreview);
-        const isPendingLine = Boolean(toNode.pending && !isCascade);
+        const dataIndex = item.indices.join(',');
+        const isInsertPreview = item.indices.some(i => loopInsertPreview?.index === i);
+        const edgeKeys = item.targets.map(t => `${item.from}->${t}`);
+        const states = edgeKeys.map(smartCascadeEdgeState).filter(Boolean);
+        let cascadeState = '';
+        if(states.includes('active')) cascadeState = 'active';
+        else if(states.some(s => s !== 'done')) cascadeState = states.find(s => s !== 'done');
+        else if(states.length) cascadeState = 'done';
+        const isCascade = !isHistory && (edgeKeys.some(k => cascadeKeys.has(k)) || Boolean(cascadeState) || isInsertPreview);
+        const isPendingLine = !isCascade && item.targets.some(t => nodes.find(n => n.id === t)?.pending);
+        const isSelectedLine = selectedConnIds.size > 0 && (selectedConnIds.has(item.from) || selectedConnIds.has(item.toId) || item.targets.some(t => selectedConnIds.has(t)));
         const fx = isHistory ? fr.x + fr.width / 2 : fr.x + fr.width;
         const fy = isHistory ? fr.y + fr.height : fr.y + fr.height / 2;
         const tx = isHistory ? tr.x + tr.width / 2 : tr.x;
@@ -4892,16 +6425,18 @@ function renderConnections(){
             isCascade && cascadeState === 'done' ? 'conn-cascade-done' : '',
             isCascade && Boolean(cascadeState) && cascadeState !== 'done' ? 'conn-cascade-wait' : '',
             isCascade && cascadeState === 'active' ? 'conn-cascade-active' : '',
-            isHistory ? 'conn-history' : ''
+            isHistory ? 'conn-history' : '',
+            isSelectedLine ? 'conn-selected' : ''
         ].filter(Boolean).join(' ');
         const color = isCascade ? '#16a34a' : isHistory ? 'rgba(100,116,139,0.46)' : kind === 'input' ? 'rgba(100,116,139,0.62)' : 'rgba(148,163,184,0.62)';
         const opacity = isPendingLine ? '.82' : '1';
         const width = kind === 'input' ? '1.9' : '1.6';
-        return `<path class="${cls}" d="${curve}" stroke="${color}" stroke-width="${width}" fill="none" opacity="${opacity}"></path><path class="conn-hit" data-conn-index="${conn.index}" d="${curve}" stroke="transparent" stroke-width="14" fill="none"></path><circle cx="${tx}" cy="${ty}" r="3.5" fill="${color}" opacity=".66"></circle><g class="conn-cut" data-conn-index="${conn.index}" transform="translate(${mx} ${my})"><circle r="8" fill="var(--card)" stroke="${color}" stroke-width="1.4"></circle><path d="M-3 -3 L3 3 M3 -3 L-3 3" stroke="${color}" stroke-width="1.5" stroke-linecap="round"></path></g>`;
+        return `<path class="${cls} conn-line" data-conn-index="${dataIndex}" d="${curve}" stroke="${color}" stroke-width="${width}" fill="none" opacity="${opacity}"></path><path class="conn-hit" data-conn-index="${dataIndex}" d="${curve}" stroke="transparent" stroke-width="14" fill="none"></path><circle class="conn-end" data-conn-index="${dataIndex}" cx="${tx}" cy="${ty}" r="3.5" fill="${color}" opacity=".66"></circle><g class="conn-cut" data-conn-index="${dataIndex}" transform="translate(${mx} ${my})"><circle r="8" fill="var(--card)" stroke="${color}" stroke-width="1.4"></circle><path d="M-3 -3 L3 3 M3 -3 L-3 3" stroke="${color}" stroke-width="1.5" stroke-linecap="round"></path></g>`;
     }).join('');
-    return `<svg class="connection-layer" width="6000" height="4000" viewBox="0 0 6000 4000" xmlns="http://www.w3.org/2000/svg">${paths}</svg>`;
+    return `<svg class="connection-layer ${reduceMotion ? 'conn-reduce-motion' : ''}" width="6000" height="4000" viewBox="0 0 6000 4000" xmlns="http://www.w3.org/2000/svg">${paths}</svg>`;
 }
 function refreshConnectionLayer(){
+    connectionLayerRaf = 0;
     const oldSvg = world.querySelector('svg.connection-layer');
     if(!oldSvg) return;
     const tpl = document.createElement('template');
@@ -4909,6 +6444,21 @@ function refreshConnectionLayer(){
     const nextSvg = tpl.content.firstElementChild;
     if(nextSvg) oldSvg.replaceWith(nextSvg);
     bindConnectionEvents();
+}
+function scheduleConnectionLayerRefresh(){
+    if(connectionLayerRaf) return;
+    connectionLayerRaf = requestAnimationFrame(refreshConnectionLayer);
+}
+let interactionLayerRaf = 0;
+// 拖动/缩放节点时，每个 mousemove 都全量重建连线 SVG + 小地图会掉帧；
+// 用 requestAnimationFrame 把它们合并成每帧最多刷新一次（节点本身的位移仍是即时的）。
+function scheduleInteractionLayerRefresh(){
+    if(interactionLayerRaf) return;
+    interactionLayerRaf = requestAnimationFrame(() => {
+        interactionLayerRaf = 0;
+        refreshConnectionLayer();
+        renderMinimap();
+    });
 }
 function moveNodeElementsDuringDrag(){
     if(!dragState) return;
@@ -4925,8 +6475,7 @@ function moveNodeElementsDuringDrag(){
     if(active && (dragState.group || [{id:dragState.id}]).some(item => item.id === active.id)){
         positionComposerForNode(active);
     }
-    refreshConnectionLayer();
-    renderMinimap();
+    scheduleInteractionLayerRefresh();
 }
 function updateNodeElementDuringResize(node){
     if(!node) return;
@@ -4935,7 +6484,7 @@ function updateNodeElementDuringResize(node){
         render();
         return;
     }
-    const imgs = node.images || [];
+    const imgs = isSmartGroupNode(node) ? smartGroupImageRefs(node).map(ref => ref.item) : (node.images || []);
     const layout = imageLayout(imgs, nodeScale(node), node);
     el.style.width = `${layout.width}px`;
     el.style.height = `${layout.height}px`;
@@ -4956,11 +6505,14 @@ function updateNodeElementDuringResize(node){
             loadingGrid.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
             loadingGrid.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
         }
+        const maxVisibleRows = isSmartGroupNode(node)
+            ? (smartGroupCompactMembers(node).length ? Number(layout.rows || 1) : SMART_GROUP_MAX_VISIBLE_ROWS)
+            : MEDIA_GROUP_MAX_VISIBLE_ROWS;
         const grid = body.querySelector('.thumb-grid');
         if(grid){
             grid.style.setProperty('--thumb-cols', layout.cols);
             grid.style.setProperty('--thumb-size', `${layout.thumb}px`);
-            const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
+            const visibleRows = Math.max(1, Math.min(maxVisibleRows, Number(layout.visibleRows || layout.rows || 1)));
             const maxHeight = visibleRows * Number(layout.thumb || 96) + Math.max(0, visibleRows - 1) * 8;
             grid.style.setProperty('--thumb-max-height', `${maxHeight}px`);
             grid.querySelectorAll('.thumb-item').forEach((itemEl, index) => {
@@ -4969,19 +6521,34 @@ function updateNodeElementDuringResize(node){
         }
         const wrap = body.querySelector('.image-wrap');
         if(wrap){
-            wrap.style.setProperty('--node-img-w', `${layout.width}px`);
-            wrap.style.setProperty('--node-img-h', `${layout.height}px`);
+            // 分组单图卡片含 16px 内边距（PAD=32），图片按内边距内的尺寸显示，避免溢出边框。
+            const wrapW = isSmartGroupNode(node) ? Math.max(24, Number(layout.innerW || 0) || (Number(layout.width) - 32)) : layout.width;
+            const wrapH = isSmartGroupNode(node) ? Math.max(24, Number(layout.innerH || 0) || (Number(layout.height) - 60)) : layout.height;
+            wrap.style.setProperty('--node-img-w', `${wrapW}px`);
+            wrap.style.setProperty('--node-img-h', `${wrapH}px`);
         }
         const media = body.querySelector('.node-img');
         if(media){
-            media.style.width = `${layout.width}px`;
-            media.style.height = `${layout.height}px`;
+            const mediaW = isSmartGroupNode(node) ? Math.max(24, Number(layout.innerW || 0) || (Number(layout.width) - 32)) : layout.width;
+            const mediaH = isSmartGroupNode(node) ? Math.max(24, Number(layout.innerH || 0) || (Number(layout.height) - 60)) : layout.height;
+            media.style.width = `${mediaW}px`;
+            media.style.height = `${mediaH}px`;
         }
     }
     const active = selectedNode();
     if(active?.id === node.id) positionComposerForNode(active);
-    refreshConnectionLayer();
-    renderMinimap();
+    scheduleInteractionLayerRefresh();
+}
+function syncSmartGroupMemberElements(group){
+    if(!isSmartGroupNode(group)) return;
+    smartGroupCompactMembers(group).forEach(member => {
+        const el = world.querySelector(`.image-node[data-id="${CSS.escape(member.id)}"]`);
+        if(el){
+            el.style.left = `${member.x || 0}px`;
+            el.style.top = `${member.y || 0}px`;
+        }
+        updateNodeElementDuringResize(member);
+    });
 }
 function isVideoMediaItem(img){
     if(!img) return false;
@@ -5070,11 +6637,12 @@ function resultMediaUrls(result){
                     urls.push(item);
                 }
             }
-            ['outputs','videos','images','urls','data','result'].forEach(key => add(value[key]));
+            ['image_items','media_items','items','outputs','videos','images','urls','data','result'].forEach(key => add(value[key]));
             ['url','path','src','uri','output','output_url','outputUrl','video','video_url','videoUrl','mp4_url','mp4Url','download_url','downloadUrl','preview_url','previewUrl'].forEach(key => add(value[key]));
         }
     };
-    ['items','outputs','videos','audios','texts','files','images','urls','data','result','output','url'].forEach(key => add(result?.[key]));
+    add(result);
+    ['image_items','media_items','items','outputs','videos','audios','texts','files','images','urls','data','result','output','url'].forEach(key => add(result?.[key]));
     const seen = new Set();
     return urls.map(item => {
         const url = typeof item === 'string' ? item : item?.url || item?.path || '';
@@ -5094,7 +6662,7 @@ function mediaKindForUrls(urls, fallback='image'){
     return fallback;
 }
 function imageRefsOnly(refs){
-    return (refs || []).filter(ref => ref?.url && mediaKindForItem(ref) === 'image');
+    return (refs || []).filter(ref => ref?.url && mediaKindForItem(ref) === 'image').slice(0, SMART_REFERENCE_IMAGE_MAX);
 }
 function looksLikeImageMediaUrl(url){
     const text = String(url || '').trim().toLowerCase();
@@ -5127,6 +6695,16 @@ function imageResolutionLabel(img){
 function imageResolutionBadgeHtml(img){
     const label = imageResolutionLabel(img);
     return label ? `<span class="image-resolution-badge">${escapeHtml(label)}</span>` : '';
+}
+function imageNameLabel(img, fallback='image'){
+    const raw = String(img?.name || fileNameFromUrl(img?.url || '') || fallback || 'image').trim();
+    return raw || 'image';
+}
+function imageNameBadgeHtml(img, options={}){
+    if(!img?.url) return '';
+    const label = imageNameLabel(img);
+    const outsideClass = options.outside ? ' image-name-badge-outside' : '';
+    return `<span class="image-name-badge${outsideClass}" data-image-name="1" title="${escapeAttr(label)}">${escapeHtml(label)}</span>`;
 }
 function thumbDisplaySize(img, maxSize){
     const limit = Math.max(28, Math.round(Number(maxSize) || 96));
@@ -5181,7 +6759,7 @@ function singleMediaHtml(img, w, h){
     return smartPreviewImgHtml(img, 768, `class="node-img" draggable="false" style="width:${w}px;height:${h}px"`);
 }
 function smartNodeHasLiveMedia(node){
-    return Boolean(!node?.pending && (node?.images || []).some(img => img?.url));
+    return Boolean(node?.type === 'smart-minimax' || (!node?.pending && (node?.images || []).some(img => img?.url)));
 }
 function mediaSignaturePartFromElement(itemEl){
     if(itemEl?.dataset?.mediaSignature) return itemEl.dataset.mediaSignature;
@@ -5224,6 +6802,11 @@ function restoreMediaPlaybackState(media, state){
     else media.addEventListener('loadedmetadata', applyTime, {once:true});
 }
 function transplantSmartMediaElements(oldNodeEl, newNodeEl){
+    const oldStage = oldNodeEl?.querySelector?.('[data-minimax-player-stage]');
+    const newStage = newNodeEl?.querySelector?.('[data-minimax-player-stage]');
+    if(oldStage && newStage && oldStage.dataset.minimaxPlayerSegment === newStage.dataset.minimaxPlayerSegment && oldStage.dataset.minimaxPlayerUrl === newStage.dataset.minimaxPlayerUrl){
+        newStage.replaceWith(oldStage);
+    }
     const oldItems = [...(oldNodeEl?.querySelectorAll?.('.thumb-item,.image-wrap') || [])];
     const newItems = [...(newNodeEl?.querySelectorAll?.('.thumb-item,.image-wrap') || [])];
     oldItems.forEach((oldItem, index) => {
@@ -5274,6 +6857,7 @@ function restoreMediaPlaybackStates(states){
 }
 function smartRunTaskLabel(run){
     const s = run?.settings || {};
+    if(s.engine === 'runninghub') return s.rhTaskLabel || s.rhWorkflowTitle || s.rhAppTitle || s.rhWorkflowId || s.rhAppId || 'RunningHub';
     if(run?.kind === 'video') return s.videoModel || 'Video';
     if(s.engine === 'comfy'){
         if(s.comfyMode === 'custom') return s.comfyWorkflow || 'ComfyUI';
@@ -5363,6 +6947,11 @@ function downloadPreviewFile(item){
     link.remove();
 }
 function previewDownloadGroupItems(){
+    // 分组预览：整组所有成员图片按阅读顺序打包。
+    if(previewNavState.groupId){
+        const group = nodes.find(n => n.id === previewNavState.groupId && isSmartGroupNode(n));
+        if(group) return smartGroupImageRefs(group).map((r, index) => ({...r.item, __index:index}));
+    }
     const node = nodes.find(n => n.id === previewNavState.nodeId);
     return (node?.images || [])
         .filter(item => item?.url)
@@ -5376,19 +6965,19 @@ function previewDownloadGroupItems(){
             return colDiff || a.__index - b.__index;
         });
 }
-async function downloadPreviewGroup(){
-    const node = nodes.find(n => n.id === previewNavState.nodeId);
-    const items = previewDownloadGroupItems();
-    if(!items.length) return;
+// 把一组图片打包成 zip 下载（预览“下载全部”和分组小菜单“批量下载”共用）。
+async function zipDownloadImageItems(title, items){
+    const list = (items || []).filter(item => item?.url);
+    if(!list.length) return;
     try {
-        const filename = safeExportFileName(`${node?.title || 'image-group'}.zip`, 'image-group.zip');
+        const filename = safeExportFileName(`${title || 'image-group'}.zip`, 'image-group.zip');
         const response = await fetch('/api/canvas-assets/download', {
             method:'POST',
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({
                 filename,
-                urls:items.map(item => item.url).filter(Boolean),
-                items:items.map((item, index) => ({url:item.url, name:downloadNameForMediaItem(item, `image-${String(index + 1).padStart(2, '0')}`)}))
+                urls:list.map(item => item.url).filter(Boolean),
+                items:list.map((item, index) => ({url:item.url, name:downloadNameForMediaItem(item, `image-${String(index + 1).padStart(2, '0')}`)}))
             })
         });
         if(!response.ok) throw new Error((await response.text()) || '批量下载失败');
@@ -5405,9 +6994,19 @@ async function downloadPreviewGroup(){
         toast((e.message || '批量下载失败').slice(0, 160));
     }
 }
+async function downloadPreviewGroup(){
+    const group = previewNavState.groupId ? nodes.find(n => n.id === previewNavState.groupId) : null;
+    const owner = group || nodes.find(n => n.id === previewNavState.nodeId);
+    return zipDownloadImageItems(owner?.title, previewDownloadGroupItems());
+}
+function downloadSmartGroupImages(group){
+    if(!isSmartGroupNode(group)) return;
+    return zipDownloadImageItems(group?.title, smartGroupImageRefs(group).map(r => r.item));
+}
 function smartRunPlatformLabel(run){
     const s = run?.settings || {};
     if(s.engine === 'comfy') return 'ComfyUI';
+    if(s.engine === 'runninghub') return 'RunningHub';
     if(s.engine === 'modelscope') return 'Modelscope';
     if(run?.kind === 'video') return videoProviderById(s.videoProvider || '')?.name || s.videoProvider || 'Video';
     return apiProviderById(s.provider_id || '')?.name || s.provider_id || 'API';
@@ -5415,6 +7014,16 @@ function smartRunPlatformLabel(run){
 function smartRunRequestMeta(run){
     const s = run?.settings || {};
     if(s.engine === 'comfy') return {workflow_json:s.comfyWorkflow || '', mode:s.comfyMode || 'text'};
+    if(s.engine === 'runninghub') return {
+        workflow_id:s.rhWorkflowId || '',
+        webapp_id:s.rhAppId || '',
+        task_id:s.rhTaskId || '',
+        mode:s.rhMode || 'workflow',
+        duration:s.duration || '',
+        aspect_ratio:s.aspectRatio || '',
+        megapixels:s.megapixels || '',
+        refs:s.refCount || 0
+    };
     if(s.engine === 'modelscope') return {backend:'Modelscope', model:s.msgenModel || '', custom_model:s.msCustomModel || ''};
     if(run?.kind === 'video') return {provider_id:s.videoProvider || '', model:s.videoModel || '', duration:s.videoDuration || '', aspect_ratio:s.videoAspect || '', resolution:s.videoResolution || ''};
     return {provider_id:s.provider_id || '', model:s.model || '', size:run?.size || '', quality:s.quality || '', n:s.count || 1};
@@ -5434,54 +7043,136 @@ function smartRunSnapshot(node, prompt, refs=[], kind='image'){
 function addSmartGenerationLog({run, outputs=[], runMs=0, error=''}) {
     if(!canvas) return;
     canvas.logs = canvas.logs || [];
+    const outputItems = resultMediaUrls(outputs).map(item => {
+        if(typeof item === 'string') return {url:item};
+        if(!item || typeof item !== 'object') return null;
+        const url = item.url || item.path || item.src || item.uri || '';
+        if(!url) return null;
+        return copyMediaSizeFields(item, {
+            url,
+            kind:item.kind || item.type || item.mediaKind || '',
+            name:item.name || item.filename || ''
+        });
+    }).filter(item => item?.url);
+    if(!error && outputItems.length) playGenerationCompleteSound();
     const entry = {
         id:uid('log'),
         createdAt:Date.now(),
         status:error ? 'failed' : 'success',
         platform:smartRunPlatformLabel(run),
+        nodeId:run?.nodeId || '',
         nodeType:run?.nodeType || 'smart-image',
         model:smartRunTaskLabel(run),
         request:smartRunRequestMeta(run),
         prompt:run?.prompt || '',
-        outputs:(outputs || []).filter(Boolean),
+        outputs:outputItems,
         refs:run?.refs || [],
         runMs:Number(runMs || 0),
         error:error ? String(error) : ''
     };
     canvas.logs = [entry, ...canvas.logs].slice(0, 500);
+    if(!error && recoverStuckLoopOutputsFromLogs()) render();
     scheduleSave();
 }
+const SMART_LOG_PREVIEW_NODE_ID = '__smart_log_preview__';
+let smartLogPreviewRestore = null;
+function smartLogOutputItem(output){
+    if(typeof output === 'string') return {url:output};
+    if(!output || typeof output !== 'object') return null;
+    const url = output.url || output.path || output.src || output.uri || '';
+    if(!url) return null;
+    return copyMediaSizeFields(output, {
+        url,
+        kind:output.kind || output.type || output.mediaKind || '',
+        name:output.name || output.filename || ''
+    });
+}
+function normalizedSizeLabel(value){
+    const parsed = parseSizeValue(value);
+    const w = Number(parsed?.width || 0);
+    const h = Number(parsed?.height || 0);
+    return w > 0 && h > 0 ? `${Math.round(w)} x ${Math.round(h)}` : '';
+}
+function smartLogSizeSummary(log, outputs=[]){
+    const req = log?.request || {};
+    const requestLabel = normalizedSizeLabel(req.size || req.resolution || '');
+    const actualLabels = [...new Set(outputs.map(imageResolutionLabel).filter(Boolean))];
+    if(!actualLabels.length) return '';
+    const actualText = actualLabels.slice(0, 3).join(', ');
+    const more = actualLabels.length > 3 ? ` +${actualLabels.length - 3}` : '';
+    const actualLabel = `${actualText}${more}`;
+    if(requestLabel && actualLabels.some(label => label !== requestLabel)){
+        return `请求 ${requestLabel} / 实际 ${actualLabel}`;
+    }
+    return `实际 ${actualLabel}`;
+}
+// 移除临时预览节点并还原选中态。供 closeImageEditor 调用。
+function cleanupSmartLogPreviewNode(){
+    if(nodes.some(n => n.id === SMART_LOG_PREVIEW_NODE_ID)) nodes = nodes.filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID);
+    if(smartLogPreviewRestore){
+        selectedId = smartLogPreviewRestore.selectedId;
+        selectedImage = smartLogPreviewRestore.selectedImage;
+        smartLogPreviewRestore = null;
+    }
+}
+function closeSmartLogLightbox(){
+    const box = document.getElementById('smartLogLightbox');
+    if(!box) return;
+    box.classList.remove('open');
+    const img = box.querySelector('img');
+    if(img){ img.onerror = null; img.removeAttribute('src'); }
+}
+// 日志缩略图的轻量预览：只弹一张大图（不进编辑器那套裁剪/涂抹的重组件），点背景或关闭按钮即关。
+function openSmartLogLightbox(url, kind='image'){
+    if(!url) return;
+    if(kind === 'video' || outputUrlLooksVideo(url)){ window.open(displayMediaUrl({url}), '_blank'); return; }
+    let box = document.getElementById('smartLogLightbox');
+    if(!box){
+        box = document.createElement('div');
+        box.id = 'smartLogLightbox';
+        box.className = 'smart-log-lightbox';
+        box.innerHTML = `<img alt="preview" draggable="false"><button class="smart-log-lightbox-close" type="button" aria-label="${escapeAttr(tr('common.close') || '关闭')}"><i data-lucide="x"></i></button>`;
+        document.body.appendChild(box);
+        box.addEventListener('click', e => {
+            if(e.target === box || e.target.closest('.smart-log-lightbox-close')) closeSmartLogLightbox();
+        });
+    }
+    const img = box.querySelector('img');
+    // 原图加载失败时回退到缩略图同款的 media-preview 代理（PIL 渲染，对截断文件更宽容）。
+    let triedFallback = false;
+    img.onerror = () => {
+        if(triedFallback) return;
+        triedFallback = true;
+        const fb = smartMediaPreviewUrl({url}, 2048);
+        if(fb && fb !== img.getAttribute('src')) img.src = fb;
+    };
+    img.src = displayMediaUrl({url});
+    box.classList.add('open');
+    refreshIcons();
+}
 function smartLogPreviewNode(url, kind='image'){
-    if(kind === 'video' || outputUrlLooksVideo(url)){
-        window.open(url, '_blank');
-        return;
-    }
-    const node = {id:'__smart_log_preview__', type:'smart-image', images:[{url, name:'log-preview', kind}], title:kind === 'video' ? 'Video' : 'Image'};
-    const prevSelectedId = selectedId;
-    const prevSelectedImage = {...selectedImage};
-    nodes.push(node);
-    try { openImageEditor(node.id, 0); }
-    finally {
-        nodes = nodes.filter(n => n.id !== node.id);
-        selectedId = prevSelectedId;
-        selectedImage = prevSelectedImage;
-    }
+    openSmartLogLightbox(url, kind);
 }
 function renderSmartCanvasLog(){
     const logs = canvas?.logs || [];
     smartLogList.innerHTML = logs.length ? logs.map(log => {
-        const thumbs = (log.outputs || []).slice(0, 8).map(url => {
-            const safe = escapeAttr(url);
-            const kind = outputUrlLooksVideo(url) ? 'video' : 'image';
-            return kind === 'video' ? smartVideoPreviewHtml(url, 256, 'data-kind="video" alt="output"') : smartPreviewImgHtml(url, 256, 'data-kind="image" alt="output"');
+        const outputs = (log.outputs || []).map(smartLogOutputItem).filter(item => item?.url);
+        const thumbs = outputs.slice(0, 8).map(item => {
+            const safe = escapeAttr(item.url);
+            const kind = item.kind || (outputUrlLooksVideo(item.url) ? 'video' : 'image');
+            const label = imageResolutionLabel(item);
+            const attrs = `data-url="${safe}" data-kind="${escapeAttr(kind)}" title="${escapeAttr(label || 'output')}" alt="output"`;
+            return kind === 'video' ? smartVideoPreviewHtml(item, 256, attrs) : smartPreviewImgHtml(item, 256, attrs);
         }).join('');
         const date = new Date(log.createdAt || Date.now()).toLocaleString(window.StudioI18n?.lang() === 'en' ? 'en-US' : 'zh-CN');
         const req = log.request || {};
         const taskId = req.task_id || req.taskId || req.prompt_id || req.promptId || '';
         const backend = req.workflow_json || req.workflow || req.provider_id || req.providerId || req.backend || '';
+        const sizeSummary = smartLogSizeSummary(log, outputs);
         const subParts = [
             date,
-            `${window.StudioI18n?.lang() === 'en' ? 'outputs' : '输出'} ${(log.outputs || []).length}`,
+            `${window.StudioI18n?.lang() === 'en' ? 'outputs' : '输出'} ${outputs.length}`,
+            sizeSummary,
             taskId ? `ID ${taskId}` : '',
             backend
         ].filter(Boolean);
@@ -5494,7 +7185,7 @@ function renderSmartCanvasLog(){
                     <span class="log-chip">${escapeHtml(formatRunDuration(log.runMs || 0))}</span>
                 </div>
                 <div class="log-subline">${subParts.map(part => `<span title="${escapeAttr(part)}">${escapeHtml(part)}</span>`).join('')}</div>
-                ${log.error ? `<div class="log-error" title="${escapeAttr(log.error)}">${escapeHtml(log.error)}</div>` : ''}
+                ${log.error ? `<div class="log-error" title="${escapeAttr(log.error)}" data-error="${escapeAttr(log.error)}">${escapeHtml(log.error)}</div>` : ''}
                 <div class="log-prompt" title="${escapeAttr(log.prompt || tr('canvas.noPromptMeta'))}" data-prompt="${escapeAttr(log.prompt || '')}">${escapeHtml(log.prompt || tr('canvas.noPromptMeta'))}</div>
             </div>
             <div class="log-thumbs">${thumbs}</div>
@@ -5507,20 +7198,24 @@ function renderSmartCanvasLog(){
             smartLogPreviewNode(el.dataset.url, el.dataset.kind || 'image');
         };
     });
-    smartLogList.querySelectorAll('[data-prompt]').forEach(el => {
-        el.onclick = e => {
-            e.stopPropagation();
-            const text = el.dataset.prompt || '';
-            if(text) navigator.clipboard?.writeText(text).catch(() => {});
-            const oldText = el.textContent;
-            el.textContent = tr('canvas.copied');
-            el.classList.add('copied');
-            setTimeout(() => {
-                el.textContent = oldText;
-                el.classList.remove('copied');
-            }, 900);
-        };
-    });
+    const bindLogCopy = (selector, key) => {
+        smartLogList.querySelectorAll(selector).forEach(el => {
+            el.onclick = async e => {
+                e.stopPropagation();
+                const text = el.dataset[key] || '';
+                const copied = await copyTextToClipboard(text);
+                const oldText = el.textContent;
+                el.textContent = copied ? tr('canvas.copied') : tr('canvas.copyFailed');
+                if(copied) el.classList.add('copied');
+                setTimeout(() => {
+                    el.textContent = oldText;
+                    el.classList.remove('copied');
+                }, 900);
+            };
+        });
+    };
+    bindLogCopy('[data-prompt]', 'prompt');
+    bindLogCopy('[data-error]', 'error');
     refreshIcons();
 }
 function openSmartCanvasLog(){
@@ -5542,10 +7237,19 @@ function promptNodeBodyHtml(node){
     node.llmProvider = resolveChatProviderId(node.llmProvider || '');
     node.llmModel = resolveChatModel(node.llmModel || '', node.llmProvider);
     node.llmSystemEnabled = node.llmSystemEnabled === true;
+    node.promptSplitEnabled = node.promptSplitEnabled === true;
+    node.promptSeparator = promptNodeSeparator(node);
     const readonly = node.llmEnabled ? 'readonly' : '';
     const systemPrompt = (node.llmSystemPrompt || '').trim();
     const inputThumbs = smartNodeInputThumbsHtml(promptNodeInputImages(node));
     const templateActive = activePromptTemplateNodeId() === node.id;
+    const promptItems = promptNodePromptItems(node);
+    const promptSplitPreviewH = promptNodeSplitPreviewHeight(node);
+    const upstreamPromptItems = promptNodeUpstreamPromptItems(node);
+    const upstreamPromptHtml = upstreamPromptItems.length ? `<div class="prompt-node-upstream">
+        <div class="prompt-node-section-title">上游输入</div>
+        <div class="prompt-node-upstream-list">${upstreamPromptItems.map((item, index) => `<div class="prompt-node-segment"><span>${index + 1}</span><p>${escapeHtml(item)}</p></div>`).join('')}</div>
+    </div>` : '';
     const llmParams = node.llmEnabled ? `
         <div class="prompt-node-llm">
             <select class="prompt-node-control prompt-llm-provider">${chatProviderOptions(node.llmProvider)}</select>
@@ -5554,6 +7258,7 @@ function promptNodeBodyHtml(node){
                 <textarea class="prompt-node-control prompt-llm-instruction" placeholder="${escapeHtml(tr('smart.promptLlmInstructionPlaceholder'))}" style="height:${promptLlmInstructionHeight(node)}px">${escapeHtml(node.llmInstruction || '')}</textarea>
                 <div class="prompt-llm-instruction-resize prompt-node-control" data-llm-instruction-resize="1" title="拖动调整高度"><span></span></div>
             </div>
+            ${upstreamPromptHtml}
             <div class="prompt-node-llm-actions">
                 <button class="prompt-node-run prompt-node-control" type="button" ${node.running ? 'disabled' : ''}><i data-lucide="${node.running ? 'loader-2' : 'play'}"></i><span>${node.running ? escapeHtml(tr('common.running')) : escapeHtml(tr('common.run'))}</span></button>
                 <button class="prompt-node-pill prompt-node-control prompt-system-toggle ${node.llmSystemEnabled ? 'active' : ''}" type="button"><i data-lucide="${node.llmSystemEnabled ? 'toggle-right' : 'toggle-left'}"></i><span>${escapeHtml(node.llmSystemEnabled ? tr('smart.promptLlmDisableSystem') : tr('smart.promptLlmEnableSystem'))}</span></button>
@@ -5564,11 +7269,29 @@ function promptNodeBodyHtml(node){
         <textarea class="prompt-node-text prompt-node-control" ${readonly} placeholder="${escapeHtml(tr('smart.promptPlaceholderNode'))}">${escapeHtml(node.text || '')}</textarea>
         <div class="prompt-node-tools">
             <button class="prompt-node-pill prompt-node-control prompt-preset-edit ${templateActive ? 'active' : ''}" type="button"><i data-lucide="library"></i><span>模板库</span></button>
+            <button class="prompt-node-pill prompt-node-control prompt-split-toggle ${node.promptSplitEnabled ? 'active' : ''}" type="button"><i data-lucide="split"></i><span>分隔符</span></button>
             <button class="prompt-node-pill prompt-llm-toggle ${node.llmEnabled ? 'active' : ''}" type="button"><i data-lucide="sparkles"></i><span>LLM</span></button>
         </div>
-        ${node.llmEnabled ? inputThumbs : ''}
+        ${node.promptSplitEnabled ? `<div class="prompt-node-split-row">
+            <label class="prompt-node-split-control prompt-node-control"><span>分隔符</span><input class="prompt-node-separator" type="text" value="${escapeHtml(node.promptSeparator)}" maxlength="8" placeholder=";"></label>
+            <span class="prompt-node-split-count">${promptItems.length || 0} 段</span>
+        </div>
+        <div class="prompt-node-segments" style="height:${promptSplitPreviewH}px">${promptItems.length ? promptItems.map((item, index) => `<div class="prompt-node-segment"><span>${index + 1}</span><p>${escapeHtml(item)}</p></div>`).join('') : ''}</div>
+        <div class="prompt-split-preview-resize prompt-node-control" data-prompt-split-resize="1" title="拖动调整高度"><span></span></div>` : ''}
+        ${inputThumbs}
         ${llmParams}
     </div>`;
+}
+function refreshPromptNodeSegmentsUi(el, node){
+    const items = promptNodePromptItems(node);
+    const count = el.querySelector('.prompt-node-split-count');
+    if(count) count.textContent = `${items.length || 0} 段`;
+    const list = el.querySelector('.prompt-node-segments');
+    if(list){
+        list.innerHTML = items.length
+            ? items.map((item, index) => `<div class="prompt-node-segment"><span>${index + 1}</span><p>${escapeHtml(item)}</p></div>`).join('')
+            : '';
+    }
 }
 function loopNumberControlHtml({label, value, key, min=1, max=100, quick=[1,2,3,4,5,6,8,10]}){
     const v = Math.max(min, Math.min(max, Number(value) || min));
@@ -5592,6 +7315,475 @@ function smartLoopTokenLabel(token){
 function smartLoopTokenChipHtml(token){
     return `<span class="loop-smart-token-chip" contenteditable="false" data-token="${escapeHtml(token)}"><span>${escapeHtml(smartLoopTokenLabel(token))}</span><button type="button" aria-label="${escapeHtml(tr('common.delete'))}" title="${escapeHtml(tr('common.delete'))}">×</button></span>`;
 }
+function smartMinimaxEnsureSegment(node){
+    if(!node || node.type !== 'smart-minimax') return null;
+    node.minimaxEngine = smartMinimaxEngine(node);
+    node.refs = node.refs && typeof node.refs === 'object' ? node.refs : {image:[], video:[], audio:[]};
+    ['image','video','audio'].forEach(kind => { if(!Array.isArray(node.refs[kind])) node.refs[kind] = []; });
+    node.materials = Array.isArray(node.materials) ? node.materials : [];
+    node.segments = Array.isArray(node.segments) ? node.segments : [];
+    if(!node.segments.length){
+        node.segments.push({id:uid('seg'), start:0, duration:Number(node.duration || 8) || 8, prompt:'', refs:{image:[], video:[], audio:[]}, trimIn:0, trimOut:Number(node.duration || 8) || 8, result:null, results:[]});
+    }
+    node.segments.forEach((seg, index) => {
+        if(!seg.id) seg.id = uid('seg');
+        seg.start = Math.max(0, Number(seg.start) || 0);
+        seg.duration = Math.max(0.5, Number(seg.duration || node.duration || 8) || 8);
+        seg.prompt = String(seg.prompt || '');
+        seg.aspectRatio = seg.aspectRatio || node.aspectRatio || '16:9 (Widescreen)';
+        seg.megapixels = Math.max(0.1, Math.min(2, Number(seg.megapixels || node.megapixels || 0.4) || 0.4));
+        seg.refs = seg.refs && typeof seg.refs === 'object' ? seg.refs : {image:[], video:[], audio:[]};
+        ['image','video','audio'].forEach(kind => { if(!Array.isArray(seg.refs[kind])) seg.refs[kind] = []; });
+        const migratedRefs = ['image','video','audio']
+            .flatMap(kind => (seg.refs[kind] || []).map(ref => ({...ref, kind})))
+            .filter(ref => ref?.url);
+        seg.refItems = uniqueReferenceImages([...(Array.isArray(seg.refItems) ? seg.refItems : []), ...migratedRefs])
+            .filter(ref => ref?.url && ['image','video','audio'].includes(mediaKindForItem(ref)))
+            .map(ref => ({...ref, kind:mediaKindForItem(ref)}))
+            .slice(0, SMART_MINIMAX_REF_IMAGE_MAX + SMART_MINIMAX_REF_VIDEO_MAX + SMART_MINIMAX_REF_AUDIO_MAX);
+        seg.results = Array.isArray(seg.results) ? seg.results : [];
+        seg.result = seg.result && seg.result.url ? seg.result : (seg.results.find(item => item?.url) || null);
+        seg.trimIn = Math.max(0, Math.min(Number(seg.trimIn) || 0, Math.max(0, seg.duration - 0.1)));
+        seg.trimOut = Math.max(seg.trimIn + 0.1, Number(seg.trimOut || seg.duration) || seg.duration);
+        seg.trimOut = Math.min(seg.duration, seg.trimOut);
+        if(index > 0){
+            const prev = node.segments[index - 1];
+            seg.start = Math.max(seg.start, Number(prev.start || 0) + Number(prev.duration || 0));
+        }
+    });
+    if(!node.selectedSegmentId || !node.segments.some(seg => seg.id === node.selectedSegmentId)) node.selectedSegmentId = node.segments[0].id;
+    node.duration = Math.max(0.5, Number(node.duration || Math.max(...node.segments.map(seg => seg.start + seg.duration))) || 8);
+    return node.segments.find(seg => seg.id === node.selectedSegmentId) || node.segments[0];
+}
+function smartMinimaxSelectedSegment(node){
+    return smartMinimaxEnsureSegment(node);
+}
+function smartMinimaxMaxForKind(kind){
+    if(kind === 'image') return SMART_MINIMAX_REF_IMAGE_MAX;
+    if(kind === 'video') return SMART_MINIMAX_REF_VIDEO_MAX;
+    return SMART_MINIMAX_REF_AUDIO_MAX;
+}
+function smartMinimaxLabelForKind(kind){
+    if(kind === 'image') return 'Image';
+    if(kind === 'video') return 'Video';
+    return 'Audio';
+}
+function smartMinimaxIconForKind(kind){
+    if(kind === 'image') return 'image';
+    if(kind === 'video') return 'film';
+    return 'file-audio';
+}
+function smartMinimaxRefsForKind(node, kind){
+    const selected = smartMinimaxSelectedSegment(node);
+    const clipRefs = (selected?.refItems || []).filter(ref => ref?.url);
+    const local = clipRefs.filter(ref => mediaKindForItem(ref) === kind);
+    const nodeRefs = node?.refs?.[kind] || [];
+    const upstream = inputImagesFor(node).filter(ref => ref?.url && mediaKindForItem(ref) === kind);
+    // Explicit clip refs own the request. Global/upstream refs are only a migration fallback
+    // for older MiniMax nodes that did not store references per timeline segment.
+    const refs = clipRefs.length ? local : (nodeRefs.length ? nodeRefs : upstream);
+    return uniqueReferenceImages(refs).filter(ref => ref?.url && mediaKindForItem(ref) === kind).slice(0, smartMinimaxMaxForKind(kind));
+}
+function smartMinimaxAllRefs(node){
+    return ['image','video','audio'].flatMap(kind => smartMinimaxRefsForKind(node, kind));
+}
+function smartMinimaxAddSegmentRefs(node, seg, refs){
+    if(!node || node.type !== 'smart-minimax' || !seg) return false;
+    smartMinimaxEnsureSegment(node);
+    seg.refs = seg.refs && typeof seg.refs === 'object' ? seg.refs : {image:[], video:[], audio:[]};
+    ['image','video','audio'].forEach(kind => { if(!Array.isArray(seg.refs[kind])) seg.refs[kind] = []; });
+    seg.refItems = Array.isArray(seg.refItems) ? seg.refItems : [];
+    let changed = false;
+    (refs || []).forEach(ref => {
+        const kind = mediaKindForItem(ref);
+        if(!['image','video','audio'].includes(kind)) return;
+        const currentKindCount = seg.refItems.filter(item => mediaKindForItem(item) === kind).length;
+        if(currentKindCount >= smartMinimaxMaxForKind(kind)) return;
+        if(seg.refItems.some(item => item?.url === ref.url)) return;
+        const item = {...ref, kind};
+        seg.refItems.push(item);
+        const list = seg.refs[kind] || [];
+        if(list.length < smartMinimaxMaxForKind(kind) && !list.some(existing => existing?.url === ref.url)) list.push(item);
+        seg.refs[kind] = list;
+        changed = true;
+    });
+    return changed;
+}
+function smartMinimaxAddRefs(node, refs){
+    return smartMinimaxAddSegmentRefs(node, smartMinimaxSelectedSegment(node), refs);
+}
+function smartMinimaxAddLibraryRefs(node, refs){
+    if(!node || node.type !== 'smart-minimax') return false;
+    node.refs = node.refs && typeof node.refs === 'object' ? node.refs : {image:[], video:[], audio:[]};
+    ['image','video','audio'].forEach(kind => { if(!Array.isArray(node.refs[kind])) node.refs[kind] = []; });
+    let changed = false;
+    (refs || []).forEach(ref => {
+        const kind = mediaKindForItem(ref);
+        if(!['image','video','audio'].includes(kind)) return;
+        const max = smartMinimaxMaxForKind(kind);
+        const list = node.refs[kind] || [];
+        if(list.length >= max) return;
+        if(list.some(item => item?.url === ref.url)) return;
+        list.push({...ref, kind});
+        node.refs[kind] = list;
+        changed = true;
+    });
+    return changed;
+}
+function smartMinimaxDetachSourceRefs(node, sourceId){
+    if(!node || node.type !== 'smart-minimax' || !sourceId) return false;
+    let changed = false;
+    const keep = ref => {
+        const remove = ref?.nodeId === sourceId;
+        if(remove) changed = true;
+        return !remove;
+    };
+    smartMinimaxEnsureSegment(node);
+    (node.segments || []).forEach(seg => {
+        seg.refItems = (seg.refItems || []).filter(keep);
+        ['image','video','audio'].forEach(kind => {
+            if(Array.isArray(seg.refs?.[kind])) seg.refs[kind] = seg.refs[kind].filter(keep);
+        });
+    });
+    ['image','video','audio'].forEach(kind => {
+        if(Array.isArray(node.refs?.[kind])) node.refs[kind] = node.refs[kind].filter(keep);
+    });
+    if(Array.isArray(node.assetRefs)) node.assetRefs = node.assetRefs.filter(keep);
+    return changed;
+}
+function addAssetToSelectedMinimaxRefs(item){
+    const node = selectedNode();
+    if(!node || node.type !== 'smart-minimax' || !item?.url) return false;
+    const seg = smartMinimaxSelectedSegment(node);
+    if(!seg) return false;
+    pushUndo();
+    const added = smartMinimaxAddSegmentRefs(node, seg, [item]);
+    selectedId = node.id;
+    selectedIds = [];
+    selectedImage = {nodeId:'', index:-1};
+    render();
+    scheduleSave();
+    toast(added ? '已加入当前 MiniMax 片段参考' : '这个素材已经在当前片段参考里');
+    return true;
+}
+function smartMinimaxTimelineTotal(node){
+    smartMinimaxEnsureSegment(node);
+    return Math.max(Number(node?.duration || 0), ...(node?.segments || []).map(seg => Number(seg.start || 0) + Number(seg.duration || 0)), 1);
+}
+function smartMinimaxCompactSegments(node){
+    if(!node?.segments?.length) return;
+    node.segments.sort((a, b) => Number(a.start || 0) - Number(b.start || 0));
+    let cursor = 0;
+    node.segments.forEach(seg => {
+        seg.start = cursor;
+        cursor += Math.max(0.5, Number(seg.duration || 1));
+    });
+    node.duration = Math.max(1, cursor);
+    node.playhead = Math.min(Number(node.playhead || 0), node.duration);
+}
+function smartMinimaxLightMediaHtml(item, label = 'Reference'){
+    const kind = mediaKindForItem(item);
+    if(kind === 'image' && item?.url) return smartPreviewImgHtml(item, 512, 'draggable="false"');
+    if(kind === 'video' && item?.url) return `<div class="minimax-light-media has-thumb is-video">${smartVideoPreviewHtml(item, 512, 'draggable="false" alt=""')}<span>${escapeHtml(item.name || label)}</span></div>`;
+    const icon = kind === 'audio' ? 'file-audio' : kind === 'video' ? 'film' : 'sparkles';
+    const title = item?.name || label;
+    return `<div class="minimax-light-media ${kind ? `is-${kind}` : ''}"><i data-lucide="${icon}"></i><span>${escapeHtml(title)}</span></div>`;
+}
+function smartMinimaxPlayerHtml(seg){
+    const result = seg?.result?.url ? seg.result : null;
+    if(!result) return `<div class="minimax-player-empty"><i data-lucide="clapperboard"></i><span>Current segment</span></div>`;
+    if(isVideoMediaItem(result)) return smartMinimaxVideoPlayerHtml(result.url);
+    if(isAudioMediaItem(result)) return `<div class="minimax-player-audio"><i data-lucide="file-audio"></i><span>${escapeHtml(result.name || 'Audio asset')}</span></div><audio src="${escapeHtml(displayMediaUrl(result))}" data-minimax-player="1" controls preload="metadata"></audio>`;
+    return `<div class="minimax-player-image">${smartPreviewImgHtml(result, 1024, 'draggable="false"')}</div>`;
+}
+function smartMinimaxPlayerStageHtml(seg){
+    return `<div class="minimax-player-content" data-minimax-player-content="1">${smartMinimaxPlayerHtml(seg)}</div>`;
+}
+function smartMinimaxActiveSegmentAt(node, time){
+    return (node?.segments || []).find(seg => time >= Number(seg.start || 0) && time <= Number(seg.start || 0) + Number(seg.duration || 0)) || smartMinimaxSelectedSegment(node);
+}
+function smartMinimaxSegmentFromDropTarget(node, target, event){
+    const explicitId = target?.dataset?.minimaxDropSegment || '';
+    if(explicitId) return node.segments.find(item => item.id === explicitId) || smartMinimaxSelectedSegment(node);
+    const track = target?.closest?.('[data-minimax-scrub-track]') || target;
+    const ruler = track?.querySelector?.('.minimax-ruler') || track;
+    const content = ruler?.querySelector?.('.minimax-track-content') || ruler;
+    const rect = ruler?.getBoundingClientRect?.();
+    if(rect && event){
+        const x = (event.clientX - rect.left) + Number(ruler.scrollLeft || 0);
+        const width = Number(content?.scrollWidth || ruler.scrollWidth || rect.width || 1);
+        const ratio = Math.max(0, Math.min(1, x / Math.max(1, width)));
+        const time = ratio * smartMinimaxTimelineTotal(node);
+        return smartMinimaxActiveSegmentAt(node, time);
+    }
+    return smartMinimaxSelectedSegment(node);
+}
+function smartMinimaxSyncPlayerDom(el, seg, time, shouldPlay=false){
+    const stage = el.querySelector('[data-minimax-player-stage]');
+    if(!stage || !seg) return null;
+    const nextId = seg.id || '';
+    const nextUrl = seg.result?.url || '';
+    if(stage.dataset.minimaxPlayerSegment !== nextId || stage.dataset.minimaxPlayerUrl !== nextUrl){
+        stage.dataset.minimaxPlayerSegment = nextId;
+        stage.dataset.minimaxPlayerUrl = nextUrl;
+        let content = stage.querySelector('[data-minimax-player-content]');
+        if(!content){
+            const resizeHandle = stage.querySelector('[data-minimax-pane-resize="preview"]');
+            content = document.createElement('div');
+            content.className = 'minimax-player-content';
+            content.dataset.minimaxPlayerContent = '1';
+            [...stage.childNodes].forEach(child => {
+                if(child !== resizeHandle) content.appendChild(child);
+            });
+            stage.insertBefore(content, resizeHandle || null);
+        }
+        content.innerHTML = smartMinimaxPlayerHtml(seg);
+        if(window.lucide) lucide.createIcons({attrs:{'stroke-width':2}});
+    }
+    const media = stage.querySelector('[data-minimax-player]');
+    if(media){
+        const owner = nodes.find(item => item.id === el.dataset.id && item.type === 'smart-minimax');
+        media.muted = Boolean(owner?.minimaxMuted);
+        if(Number.isFinite(Number(owner?.minimaxVolume))) media.volume = Math.max(0, Math.min(1, Number(owner.minimaxVolume)));
+        const rel = Math.max(0, Number(time || 0) - Number(seg.start || 0));
+        const trimIn = Math.max(0, Number(seg.trimIn || 0));
+        const trimOut = Math.max(trimIn + 0.1, Number(seg.trimOut || seg.duration || rel));
+        const target = Math.max(trimIn, Math.min(trimOut, rel));
+        const seekThreshold = shouldPlay && !media.paused ? 0.35 : 0.05;
+        if(Number.isFinite(target) && Math.abs((media.currentTime || 0) - target) > seekThreshold){
+            try { media.currentTime = target; } catch {}
+        }
+        if(shouldPlay && media.paused) media.play?.().catch(() => {});
+        if(!shouldPlay && !media.paused) media.pause?.();
+    }
+    return media;
+}
+function smartMinimaxApplyTimelineTime(el, node, time, options={}){
+    const safeTime = smartMinimaxSetPlayheadDom(el, node, time);
+    const hit = smartMinimaxActiveSegmentAt(node, safeTime);
+    const changed = Boolean(hit?.id && hit.id !== node.selectedSegmentId);
+    if(changed){
+        node.selectedSegmentId = hit.id;
+        smartMinimaxSetActiveSegmentDom(el, node, hit);
+        smartMinimaxSyncFormDom(el, hit);
+        smartMinimaxSyncActionDom(el, hit);
+    }
+    if(hit && (options.syncPlayer || changed)) smartMinimaxSyncPlayerDom(el, hit, safeTime, Boolean(options.play));
+    return {time:safeTime, seg:hit, changed};
+}
+function smartMinimaxSetPlayheadDom(el, node, time){
+    const total = smartMinimaxTimelineTotal(node);
+    const safeTime = Math.max(0, Math.min(total, Number(time) || 0));
+    node.playhead = safeTime;
+    const pct = total > 0 ? (safeTime / total) * 100 : 0;
+    el.querySelectorAll('[data-minimax-playhead]').forEach(head => { head.style.left = `${pct}%`; });
+    const label = el.querySelector('[data-minimax-time-label]');
+    if(label){
+        const fmt = value => {
+            const n = Number(value) || 0;
+            return `${n.toFixed(n % 1 ? 1 : 0)}s`;
+        };
+        label.textContent = `${fmt(safeTime)} / ${fmt(total)}`;
+    }
+    return safeTime;
+}
+function smartMinimaxSyncFormDom(el, seg){
+    if(!seg) return;
+    const prompt = el.querySelector('[data-minimax-prompt]');
+    if(prompt && document.activeElement !== prompt) prompt.value = String(seg.prompt || '');
+    el.querySelectorAll('[data-minimax-seg-number]').forEach(input => {
+        if(document.activeElement === input) return;
+        const key = input.dataset.minimaxSegNumber;
+        if(key === 'duration') input.value = Math.max(0.5, Number(seg.duration || 0.5));
+        if(key === 'megapixels') input.value = Math.max(0.1, Number(seg.megapixels || 0.4));
+    });
+    el.querySelectorAll('[data-minimax-select]').forEach(select => {
+        if(document.activeElement === select) return;
+        const key = select.dataset.minimaxSelect;
+        if(key && seg[key]) select.value = seg[key];
+    });
+}
+function smartMinimaxSyncActionDom(el, seg){
+    const hasResult = Boolean(seg?.result?.url);
+    el.querySelectorAll('[data-minimax-export-selected], [data-minimax-result-delete]').forEach(btn => {
+        btn.disabled = !hasResult;
+    });
+    el.querySelectorAll('[data-minimax-play-timeline]').forEach(btn => { btn.disabled = false; });
+}
+function smartMinimaxSetActiveSegmentDom(el, node, seg){
+    if(!seg) return;
+    el.querySelectorAll('[data-minimax-segment], .minimax-ref-clip').forEach(item => {
+        item.classList.toggle('active', item.dataset.minimaxSegment === seg.id);
+    });
+    el.querySelectorAll('[data-minimax-ref-track]').forEach(track => {
+        track.dataset.minimaxActiveSegment = seg.id;
+    });
+}
+function smartMinimaxSetSegmentResult(node, seg, item){
+    if(!node || !seg || !item?.url) return false;
+    const kind = mediaKindForItem(item) || item.kind || 'video';
+    const result = {...item, kind, name:item.name || downloadNameForMediaItem(item, 'minimax')};
+    seg.result = result;
+    seg.results = Array.isArray(seg.results) ? seg.results : [];
+    if(!seg.results.some(existing => existing?.url === result.url)) seg.results.unshift(result);
+    node.materials = Array.isArray(node.materials) ? node.materials : [];
+    if(!node.materials.some(existing => existing?.url === result.url)) node.materials.unshift({...result, segmentId:seg.id, created_at:Date.now()});
+    return true;
+}
+function smartMinimaxMaterialFromDrag(node, dataTransfer){
+    const raw = readSmartDropData(dataTransfer, 'application/x-minimax-material');
+    if(raw){
+        try {
+            const data = JSON.parse(raw);
+            const source = nodes.find(n => n.id === data.nodeId && n.type === 'smart-minimax');
+            const item = source?.materials?.[Number(data.index)];
+            if(item?.url) return item;
+        } catch {}
+    }
+    const assetRaw = readSmartDropData(dataTransfer, 'application/x-smart-asset');
+    if(assetRaw){
+        try {
+            const asset = JSON.parse(assetRaw);
+            if(asset?.url) return assetNodeImageFromItem(asset);
+        } catch {}
+    }
+    const url = smartDropTextCandidates(dataTransfer).find(isRemoteSmartImageDropValue) || '';
+    return url ? {url, kind:mediaKindForUrls([url], 'video'), name:fileNameFromUrl(url) || 'material.mp4'} : null;
+}
+function smartMinimaxAssetFromDrag(node, dataTransfer){
+    const raw = readSmartDropData(dataTransfer, 'application/x-minimax-asset');
+    if(!raw) return null;
+    try {
+        const data = JSON.parse(raw);
+        const source = nodes.find(n => n.id === data.nodeId && n.type === 'smart-minimax');
+        const item = source?.assetRefs?.[Number(data.index)];
+        if(item?.url) return item;
+    } catch {}
+    return null;
+}
+function smartMinimaxRefFromDrag(dataTransfer){
+    const raw = readSmartDropData(dataTransfer, 'application/x-minimax-ref');
+    if(!raw) return null;
+    try {
+        const data = JSON.parse(raw);
+        const source = nodes.find(n => n.id === data.nodeId && n.type === 'smart-minimax');
+        const seg = source?.segments?.find(item => item.id === data.segmentId);
+        const index = Number(data.index);
+        const item = seg?.refItems?.[index];
+        const kind = mediaKindForItem(item);
+        if(item?.url) return {...item, kind, __minimaxDrag:{nodeId:data.nodeId, segmentId:data.segmentId, kind, index, copy:Boolean(data.copy)}};
+    } catch {}
+    return null;
+}
+async function smartMinimaxDropItemsFromEvent(e){
+    const ref = smartMinimaxRefFromDrag(e.dataTransfer);
+    if(ref?.url) return [ref];
+    const asset = smartMinimaxAssetFromDrag(null, e.dataTransfer);
+    if(asset?.url) return [asset];
+    const direct = smartMinimaxMaterialFromDrag(null, e.dataTransfer);
+    if(direct?.url) return [direct];
+    const files = smartImageFilesFromDataTransfer(e.dataTransfer);
+    if(files.length){
+        const uploaded = await uploadFilesFromDataTransfer(e.dataTransfer);
+        return uploaded.map(file => ({...file, kind:file.kind || mediaKindForItem(file)})).filter(item => item?.url);
+    }
+    const payload = await resolveSmartImageDropPayload(e.dataTransfer);
+    if(payload.type === 'url') return [{url:payload.url, kind:mediaKindForUrls([payload.url], 'video'), name:fileNameFromUrl(payload.url) || 'material.mp4'}];
+    if(payload.type === 'localPaths') {
+        return (payload.localPaths || []).map(url => ({
+            url,
+            kind:mediaKindForUrls([url], 'image'),
+            name:fileNameFromUrl(url) || smartImageNameFromUrl(url) || 'reference'
+        })).filter(item => item.url);
+    }
+    const textUrl = smartDropTextCandidates(e.dataTransfer).find(value => {
+        const text = String(value || '').trim();
+        return text.startsWith('/') || /^\.{1,2}\//.test(text);
+    }) || '';
+    if(textUrl) return [{url:textUrl, kind:mediaKindForUrls([textUrl], 'image'), name:fileNameFromUrl(textUrl) || smartImageNameFromUrl(textUrl) || 'reference'}];
+    return [];
+}
+function smartMinimaxDropZoneFromEvent(el, event){
+    if(!el || !event) return null;
+    const x = Number(event.clientX);
+    const y = Number(event.clientY);
+    const pointHit = Number.isFinite(x) && Number.isFinite(y) ? (document.elementFromPoint(x, y) || event.target || null) : (event.target || null);
+    const direct = pointHit?.closest?.('[data-minimax-asset-library], [data-minimax-ref-track], [data-minimax-drop-segment], [data-minimax-player-stage], .minimax-ref-label, .minimax-ref-gutter') || null;
+    if(direct && el.contains(direct)) return direct;
+    const zones = [...el.querySelectorAll('[data-minimax-asset-library], [data-minimax-ref-track], [data-minimax-drop-segment], [data-minimax-player-stage], .minimax-ref-label, .minimax-ref-gutter')];
+    for(const zone of zones){
+        const rect = zone.getBoundingClientRect?.();
+        if(!rect) continue;
+        if(Number.isFinite(x) && Number.isFinite(y) && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return zone;
+    }
+    const fallback = pointHit?.closest?.('.minimax-smart-node') || null;
+    return fallback && el.contains(fallback) ? fallback : null;
+}
+function smartMinimaxDropAccepted(dataTransfer){
+    const types = smartDropDataTypes(dataTransfer);
+    return hasSmartImageDropData(dataTransfer)
+        || hasSmartAssetDrag(dataTransfer)
+        || types.includes('application/x-minimax-material')
+        || types.includes('application/x-minimax-asset')
+        || types.includes('application/x-minimax-ref');
+}
+async function handleMinimaxTimelineDrop(el, node, event, zone){
+    if(!el || !node || node.type !== 'smart-minimax' || !zone) return false;
+    const items = await smartMinimaxDropItemsFromEvent(event);
+    const item = items.find(entry => ['video','image','audio'].includes(mediaKindForItem(entry))) || items[0];
+    if(!item?.url) return false;
+    const dropTarget = event.target?.closest?.('[data-minimax-drop-segment]') || zone;
+    const intoRefTrack = Boolean(zone.closest?.('[data-minimax-ref-track],.minimax-ref-clip,.minimax-ref-label,.minimax-ref-gutter') || zone.matches?.('[data-minimax-ref-track],.minimax-ref-label,.minimax-ref-gutter') || zone.classList?.contains('minimax-ref-clip'));
+    const seg = smartMinimaxSegmentFromDropTarget(node, dropTarget, event) || (intoRefTrack ? smartMinimaxSelectedSegment(node) : null);
+    if(!seg) return false;
+    pushUndo();
+    node.selectedSegmentId = seg.id;
+    const types = smartDropDataTypes(event.dataTransfer);
+    const intoAssetLibrary = Boolean(zone.closest?.('[data-minimax-asset-library]') || zone.matches?.('[data-minimax-asset-library]'));
+    const intoVideoTrack = Boolean(zone.closest?.('.minimax-video-track,.minimax-tl-clip') || zone.classList?.contains('minimax-video-track') || zone.classList?.contains('minimax-tl-clip'));
+    if(intoAssetLibrary){
+        smartMinimaxAddLibraryRefs(node, [item]);
+    } else if(types.includes('application/x-minimax-material') && !intoRefTrack && intoVideoTrack) {
+        smartMinimaxSetSegmentResult(node, seg, item);
+    } else {
+        const added = smartMinimaxAddSegmentRefs(node, seg, [item]);
+        const drag = item.__minimaxDrag;
+        const copyRef = event.altKey || Boolean(drag?.copy);
+        if(added && drag && !copyRef && drag.segmentId !== seg.id){
+            const source = nodes.find(n => n.id === drag.nodeId && n.type === 'smart-minimax');
+            const sourceSeg = source?.segments?.find(entry => entry.id === drag.segmentId);
+            const existing = sourceSeg?.refItems?.[Number(drag.index)];
+            if(existing?.url === item.url) {
+                sourceSeg.refItems.splice(Number(drag.index), 1);
+                ['image','video','audio'].forEach(kind => {
+                    if(Array.isArray(sourceSeg.refs?.[kind])) sourceSeg.refs[kind] = sourceSeg.refs[kind].filter(ref => ref?.url !== item.url);
+                });
+            }
+        }
+    }
+    render();
+    scheduleSave();
+    return true;
+}
+function globalMinimaxDropContext(event){
+    const x = Number(event?.clientX);
+    const y = Number(event?.clientY);
+    const pointHit = Number.isFinite(x) && Number.isFinite(y) ? (document.elementFromPoint(x, y) || event?.target || null) : (event?.target || null);
+    let el = pointHit?.closest?.('.minimax-smart-node') || event?.target?.closest?.('.minimax-smart-node') || null;
+    if(!el && Number.isFinite(x) && Number.isFinite(y)){
+        el = [...document.querySelectorAll('.minimax-smart-node')].find(item => {
+            const rect = item.getBoundingClientRect?.();
+            return rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+        }) || null;
+    }
+    if(!el?.dataset?.id) return null;
+    const node = nodes.find(item => item.id === el.dataset.id && item.type === 'smart-minimax');
+    if(!node) return null;
+    const zone = smartMinimaxDropZoneFromEvent(el, event);
+    if(!zone) return null;
+    return {el, node, zone};
+}
+
 function smartLoopVariableHtml(text){
     return String(text || '').split(/(《计数》|\[计数\])/g).map(part => {
         if(part === '《计数》' || part === '[计数]') return smartLoopTokenChipHtml('《计数》');
@@ -5646,7 +7838,7 @@ function smartLoopBodyHtml(node){
         ? trf('smart.loopPromptHintFound', {n:promptItems.length})
         : tr('smart.loopPromptHintVariable');
     const currentUpstreamPrompt = smartLoopSelectedInputPrompt(node, {index:node.loopStart});
-    const defaultPrompt = tr('smart.loopDefaultPrompt') || '现在生成第《计数》张卖点图片';
+    const defaultPrompt = smartLoopDefaultPromptText();
     const loopRunState = smartCascadeRunForLoop(node.id);
     const loopRunning = Boolean(loopRunState);
     const loopStopping = Boolean(loopRunState?.stopRequested);
@@ -5674,11 +7866,14 @@ function smartLoopBodyHtml(node){
                 <div class="loop-smart-upstream-text">${escapeHtml(currentUpstreamPrompt)}</div>
             </div>` : ''}
             <div class="loop-smart-prompt-list">
-                ${visiblePromptFields.map((value, index) => `<div class="loop-smart-prompt-item">
+                ${visiblePromptFields.map((value, index) => {
+                    const displayValue = promptItems.length && isSmartLoopDefaultPrompt(value) ? '' : value;
+                    return `<div class="loop-smart-prompt-item">
                     <div class="loop-smart-prompt-index">${index + 1}</div>
-                    <div class="loop-smart-control loop-smart-text" contenteditable="true" data-loop-prompt-index="${index}" data-placeholder="${escapeHtml(tr('canvas.loopVariablePlaceholder'))}">${smartLoopVariableHtml(value || (index === 0 && !promptFields.length ? defaultPrompt : ''))}</div>
+                    <div class="loop-smart-control loop-smart-text" contenteditable="true" data-loop-prompt-index="${index}" data-placeholder="${escapeHtml(tr('canvas.loopVariablePlaceholder'))}">${smartLoopVariableHtml(displayValue || (index === 0 && !promptFields.length && !promptItems.length ? defaultPrompt : ''))}</div>
                     <button class="loop-smart-control loop-smart-icon-btn" type="button" data-loop-prompt-delete="${index}" ${visiblePromptFields.length <= 1 ? 'disabled' : ''} title="${escapeHtml(tr('common.delete'))}" aria-label="${escapeHtml(tr('common.delete'))}">×</button>
-                </div>`).join('')}
+                </div>`;
+                }).join('')}
             </div>
             <div class="loop-smart-row loop-smart-prompt-actions">
                 <button class="loop-smart-control loop-smart-token loop-smart-counter-token" type="button" data-loop-token="《计数》">${escapeHtml(tr('canvas.counterToken'))}</button>
@@ -5693,7 +7888,214 @@ function smartLoopBodyHtml(node){
         </div>
     </div>`;
 }
+function smartGroupBodyHtml(node){
+    const groupThumbLayout = smartGroupThumbLayout(node);
+    const refThumbs = groupThumbLayout?.refs || [];
+    const members = smartGroupMembers(node);
+    const counts = members.reduce((acc, member) => {
+        if(member.type === 'smart-prompt') acc.prompt += 1;
+        else if(member.type === 'smart-loop') acc.loop += 1;
+        return acc;
+    }, {prompt:0, media:refThumbs.length, loop:0});
+    const summary = [
+        counts.prompt ? `${counts.prompt} 提示词` : '',
+        counts.media ? `${counts.media} 图片` : '',
+        counts.loop ? `${counts.loop} 循环` : ''
+    ].filter(Boolean).join(' · ') || '双击或拖入图片';
+    if(refThumbs.length){
+        const totalThumbs = Math.max(1, Number(groupThumbLayout?.rows || 1) * Number(groupThumbLayout?.cols || 1));
+        if(totalThumbs === 1 && refThumbs.length === 1){
+            const ref = refThumbs[0];
+            const innerW = Math.max(24, Number(groupThumbLayout.innerW || groupThumbLayout.width || SMART_GROUP_DEFAULT_WIDTH));
+            const innerH = Math.max(24, Number(groupThumbLayout.innerH || groupThumbLayout.height || SMART_GROUP_DEFAULT_HEIGHT));
+            const canDelete = ref.nodeId === node.id;
+            return `<div class="smart-group-card has-thumbs">
+                <div class="smart-group-summary"><i data-lucide="group"></i><span>${escapeHtml(summary)}</span></div>
+                <div class="image-wrap smart-group-single-thumb ${selectedImage.nodeId === ref.nodeId && Number(selectedImage.index) === Number(ref.index) ? 'image-selected' : ''}" data-ref-node-id="${escapeAttr(ref.nodeId)}" data-ref-image-index="${ref.index}" data-image-index="${ref.index}" data-media-signature="${escapeAttr(`${mediaKindForItem(ref.item)}:${ref.item?.url || ''}`)}" style="--node-img-w:${innerW}px;--node-img-h:${innerH}px">${singleMediaHtml(ref.item, innerW, innerH)}${imageNameBadgeHtml(ref.item)}${imageResolutionBadgeHtml(ref.item)}${canDelete ? `<button class="mini-x image-delete" type="button" data-image-index="${ref.index}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button>` : ''}</div>
+            </div>`;
+        }
+        const groupMaxVisibleRows = (groupThumbLayout.compactMembers || []).length ? Number(groupThumbLayout.rows || 1) : SMART_GROUP_MAX_VISIBLE_ROWS;
+        const visibleRows = Math.max(1, Math.min(groupMaxVisibleRows, Number(groupThumbLayout.visibleRows || groupThumbLayout.rows || 1)));
+        const maxHeight = Math.max(44, visibleRows * Number(groupThumbLayout.thumb || 96) + Math.max(0, visibleRows - 1) * 8);
+        return `<div class="smart-group-card has-thumbs">
+            <div class="smart-group-summary"><i data-lucide="group"></i><span>${escapeHtml(summary)}</span></div>
+            <div class="thumb-grid smart-group-thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${groupThumbLayout.cols}; --thumb-size:${groupThumbLayout.thumb}px; --thumb-max-height:${maxHeight}px">${refThumbs.map(ref => {
+                const canDelete = ref.nodeId === node.id;
+                return `<div class="thumb-item ${selectedImage.nodeId === ref.nodeId && Number(selectedImage.index) === Number(ref.index) ? 'image-selected' : ''}" data-ref-node-id="${escapeAttr(ref.nodeId)}" data-ref-image-index="${ref.index}" data-image-index="${ref.index}" data-media-signature="${escapeAttr(`${mediaKindForItem(ref.item)}:${ref.item?.url || ''}`)}">${thumbMediaHtml(ref.item)}${imageNameBadgeHtml(ref.item)}${imageResolutionBadgeHtml(ref.item)}${canDelete ? `<button class="mini-x image-delete" type="button" data-image-index="${ref.index}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button>` : ''}</div>`;
+            }).join('')}</div>
+        </div>`;
+    }
+    return `<div class="smart-group-card">
+        <div class="smart-group-summary"><i data-lucide="group"></i><span>${escapeHtml(summary)}</span></div>
+        ${members.length ? '' : `<div class="smart-group-empty"><i data-lucide="plus"></i><span>拖入图片自动收进分组</span></div>`}
+    </div>`;
+}
+function smartMinimaxBodyHtml(node){
+    const selected = smartMinimaxSelectedSegment(node);
+    const total = Math.max(Number(node.duration || 0), ...node.segments.map(seg => Number(seg.start || 0) + Number(seg.duration || 0)));
+    const fmt = value => {
+        const n = Number(value) || 0;
+        return n.toFixed(n % 1 ? 1 : 0);
+    };
+    const timeLabel = value => `${fmt(value)}s`;
+    const playhead = Math.max(0, Math.min(total || 1, Number(node.playhead || selected?.start || 0) || 0));
+    const playheadPct = total > 0 ? (playhead / total) * 100 : 0;
+    const ticks = Array.from({length:9}).map((_, index) => {
+        const pct = index * 12.5;
+        return `<span class="minimax-tick" style="left:${pct}%"><b>${timeLabel((total || 0) * pct / 100)}</b></span>`;
+    }).join('');
+    const timeline = node.segments.map((seg, index) => {
+        const start = Number(seg.start || 0);
+        const duration = Math.max(0.5, Number(seg.duration || 1));
+        const left = total > 0 ? (start / total) * 100 : 0;
+        const width = total > 0 ? Math.max(5, (duration / total) * 100) : 100;
+        const active = seg.id === node.selectedSegmentId;
+        const trimIn = Math.max(0, Number(seg.trimIn) || 0);
+        const trimOut = Math.min(duration, Math.max(trimIn + 0.1, Number(seg.trimOut || duration) || duration));
+        const result = seg.result?.url ? seg.result : null;
+        const media = result ? smartMinimaxLightMediaHtml(result, `Clip ${index + 1}`) : `<div class="minimax-clip-empty"><i data-lucide="sparkles"></i></div>`;
+        const refCount = (seg.refItems || []).filter(ref => ref?.url).length;
+        return `<div class="minimax-segment minimax-tl-clip ${active ? 'active' : ''} ${result ? 'has-result' : ''}" data-minimax-segment="${escapeAttr(seg.id)}" data-minimax-drop-segment="${escapeAttr(seg.id)}" style="left:${left}%;width:${Math.min(width, 100 - left)}%" title="Clip ${index + 1} · ${fmt(start)}s-${fmt(start + duration)}s">
+            <div class="minimax-clip-media">${media}</div>
+            <div class="minimax-clip-meta"><b>Clip ${index + 1}</b><span>${timeLabel(start)} - ${timeLabel(start + duration)}</span></div>
+            ${result ? `<span class="minimax-segment-result"><i data-lucide="video"></i></span>` : ''}
+            ${refCount ? `<span class="minimax-clip-ref-count"><i data-lucide="paperclip"></i>${refCount}</span>` : ''}
+            ${node.segments.length > 1 ? `<button type="button" class="minimax-clip-delete" data-minimax-segment-delete="${escapeAttr(seg.id)}" title="Delete"><i data-lucide="trash-2"></i></button>` : ''}
+            <span class="minimax-trim minimax-trim-left" data-minimax-trim="left" data-minimax-trim-segment="${escapeAttr(seg.id)}" style="left:${(trimIn / duration) * 100}%"></span>
+            <span class="minimax-trim minimax-trim-right" data-minimax-trim="right" data-minimax-trim-segment="${escapeAttr(seg.id)}" style="left:${(trimOut / duration) * 100}%"></span>
+        </div>`;
+    }).join('');
+    const refsForSegment = seg => (seg.refItems || []).map((ref, refIndex) => ({...ref, __index:refIndex, kind:mediaKindForItem(ref)}))
+        .filter(item => item?.url)
+        .slice(0, SMART_MINIMAX_REF_IMAGE_MAX + SMART_MINIMAX_REF_VIDEO_MAX + SMART_MINIMAX_REF_AUDIO_MAX);
+    const segmentRefLists = new Map(node.segments.map(seg => [seg.id, refsForSegment(seg)]));
+    const refLaneCount = Math.max(1, ...node.segments.map(seg => segmentRefLists.get(seg.id)?.length || 0));
+    const refTrack = Array.from({length:refLaneCount}).map((_, laneIndex) => {
+        const laneClips = node.segments.map((seg, index) => {
+            const start = Number(seg.start || 0);
+            const duration = Math.max(0.5, Number(seg.duration || 1));
+            const left = total > 0 ? (start / total) * 100 : 0;
+            const width = total > 0 ? Math.max(5, (duration / total) * 100) : 100;
+            const active = seg.id === node.selectedSegmentId;
+            const ref = segmentRefLists.get(seg.id)?.[laneIndex] || null;
+            const media = ref ? smartMinimaxLightMediaHtml(ref, `Ref ${laneIndex + 1}`) : `<div class="minimax-clip-empty"><i data-lucide="paperclip"></i></div>`;
+            const dragAttrs = ref ? ` draggable="true" data-minimax-ref-drag="${escapeAttr(`${seg.id}:${ref.__index}`)}"` : '';
+            return `<div class="minimax-ref-clip ${active ? 'active' : ''} ${ref ? 'has-ref' : 'is-empty'}" data-minimax-segment="${escapeAttr(seg.id)}" data-minimax-drop-segment="${escapeAttr(seg.id)}"${dragAttrs} style="left:${left}%;width:${Math.min(width, 100 - left)}%">
+                <div class="minimax-ref-media">${media}</div>
+                ${ref ? `<button type="button" data-minimax-ref-thumb-delete="${escapeAttr(`${seg.id}:${ref.__index}`)}" title="Remove reference"><i data-lucide="x"></i></button>` : ''}
+                <span class="minimax-ref-counts">${ref ? escapeHtml(ref.name || `Ref ${laneIndex + 1}`) : `Ref ${laneIndex + 1}`}</span>
+            </div>`;
+        }).join('');
+        return `<div class="minimax-ref-lane">${laneClips}</div>`;
+    }).join('');
+    const selectedResult = selected?.result?.url ? selected.result : null;
+    const previewH = Math.max(130, Math.min(760, Number(node.minimaxPreviewH || 190)));
+    const videoTrackH = Math.max(44, Math.min(160, Number(node.minimaxVideoTrackH || 70)));
+    const refLaneH = Math.max(28, Math.min(160, Number(node.minimaxRefLaneH || 42)));
+    const libraryW = Math.max(178, Math.min(420, Number(node.minimaxLibraryW || 178)));
+    const refTrackH = Math.max(72, refLaneCount * refLaneH);
+    const timelineZoom = Math.max(1, Math.min(8, Number(node.timelineZoom || 1)));
+    const timelineWidth = `${Math.round(timelineZoom * 100)}%`;
+    const refAssets = uniqueReferenceImages([
+        ...node.segments.flatMap(seg => (seg.refItems || []).map(ref => ({...ref, kind:mediaKindForItem(ref), segmentId:seg.id}))),
+        ...['image','video','audio'].flatMap(kind => (node.refs?.[kind] || []).map(ref => ({...ref, kind}))),
+        ...inputImagesFor(node).filter(ref => ref?.url && ['image','video','audio'].includes(mediaKindForItem(ref))).map(ref => ({...ref, kind:mediaKindForItem(ref)}))
+    ]).filter(item => item?.url).slice(0, 36);
+    node.assetRefs = refAssets;
+    const materials = (node.materials || []).filter(item => item?.url).slice(0, 24);
+    const assetHtml = refAssets.length ? refAssets.map((item, index) => `<div class="minimax-material-card minimax-asset-item" draggable="true" data-minimax-asset="${index}" title="${escapeAttr(item.name || smartMinimaxLabelForKind(mediaKindForItem(item)))}">
+        ${smartMinimaxLightMediaHtml(item, smartMinimaxLabelForKind(mediaKindForItem(item)))}
+        <span>${escapeHtml(smartMinimaxLabelForKind(mediaKindForItem(item)))}</span>
+    </div>`).join('') : `<div class="minimax-library-empty"><i data-lucide="database"></i><span>Assets</span></div>`;
+    const materialHtml = materials.length ? materials.map((item, index) => `<div class="minimax-material-card minimax-output-item" draggable="true" data-minimax-material="${index}" title="${escapeAttr(item.name || '??')}">
+        ${smartMinimaxLightMediaHtml(item, 'Output')}
+        <button type="button" data-minimax-download-material="${index}" title="Download"><i data-lucide="download"></i></button>
+        <button type="button" data-minimax-use-material="${index}" title="Use as current result"><i data-lucide="replace"></i></button>
+    </div>`).join('') : `<div class="minimax-library-empty"><i data-lucide="inbox"></i><span>Output</span></div>`;
+    const segDuration = Math.max(0.5, Number(selected?.duration || node.duration || 8) || 8);
+    const aspectRatio = selected?.aspectRatio || node.aspectRatio || '16:9 (Widescreen)';
+    const megapixels = Number(selected?.megapixels || node.megapixels || 0.4);
+    const selectedIndex = Math.max(0, node.segments.findIndex(item => item.id === selected?.id));
+    const selectedRefs = refsForSegment(selected || {refItems:[]});
+    const selectedRefSummary = ['image','video','audio']
+        .map(kind => ({kind, count:selectedRefs.filter(item => item.kind === kind).length}))
+        .filter(item => item.count > 0);
+    const minimaxEngine = smartMinimaxEngine(node);
+    return `<div class="minimax-card minimax-workbench">
+        <div class="minimax-wb-toolbar">
+            <div class="minimax-brand">
+                <i data-lucide="clapperboard"></i>
+                <span>MiniMax H3</span>
+                <b data-minimax-time-label="1">${timeLabel(playhead)} / ${timeLabel(total)}</b>
+            </div>
+            <div class="minimax-transport"></div>
+            <div class="minimax-top-actions">
+                <button type="button" data-minimax-export-selected="1" ${selectedResult ? '' : 'disabled'} title="Export selected clip"><i data-lucide="download"></i></button>
+                <button type="button" data-minimax-export-full="1" title="Export timeline"><i data-lucide="file-down"></i></button>
+            </div>
+        </div>
+        <div class="minimax-wb-body" style="--minimax-library-w:${libraryW}px">
+            <div class="minimax-library minimax-asset-bin" data-minimax-asset-library="1">
+                <span class="minimax-pane-resize minimax-library-resize" data-minimax-pane-resize="library"></span>
+                <div class="minimax-library-head"><i data-lucide="database"></i><span>Assets</span></div>
+                <div class="minimax-library-list">${assetHtml}</div>
+                <div class="minimax-library-head minimax-output-head"><i data-lucide="folder-output"></i><span>Output</span></div>
+                <div class="minimax-library-list minimax-output-list">${materialHtml}</div>
+            </div>
+            <div class="minimax-wb-main" style="--minimax-preview-h:${previewH}px;--minimax-video-h:${videoTrackH}px;--minimax-ref-h:${refTrackH}px;--minimax-ref-lane-h:${refLaneH}px">
+                <div class="minimax-player-stage" data-minimax-player-stage="1" data-minimax-player-segment="${escapeAttr(selected?.id || '')}" data-minimax-player-url="${escapeAttr(selectedResult?.url || '')}">
+                    ${smartMinimaxPlayerStageHtml(selected)}
+                    <span class="minimax-pane-resize minimax-preview-resize" data-minimax-pane-resize="preview"></span>
+                </div>
+                <div class="minimax-edit-timeline" data-minimax-scrub-track="1">
+                    <span class="minimax-pane-resize minimax-video-resize" data-minimax-pane-resize="video"></span>
+                    <span class="minimax-pane-resize minimax-ref-resize" data-minimax-pane-resize="refs"></span>
+                    <div class="minimax-timeline-controls">
+                        <button type="button" data-minimax-play-timeline="1" title="Play / pause"><i data-lucide="play"></i></button>
+                        <button type="button" data-minimax-toggle-mute="1" title="${node.minimaxMuted ? 'Unmute' : 'Mute'}"><i data-lucide="${node.minimaxMuted ? 'volume-x' : 'volume-2'}"></i></button>
+                    </div>
+                    <div class="minimax-ruler"><div class="minimax-track-content" style="width:${timelineWidth}">${ticks}<span class="minimax-playhead" data-minimax-playhead="1" style="left:${playheadPct}%"></span></div></div>
+                    <div class="minimax-add-gutter minimax-ruler-gutter"></div>
+                    <div class="minimax-track-label minimax-video-label">Video</div>
+                    <div class="minimax-track minimax-video-track"><div class="minimax-track-content" style="width:${timelineWidth}">${timeline}</div></div>
+                    <button type="button" class="minimax-video-add" data-minimax-add-segment="1" title="Add blank segment"><i data-lucide="plus"></i></button>
+                    <div class="minimax-track-label minimax-ref-label">Refs</div>
+                    <div class="minimax-ref-track" data-minimax-ref-track="1" data-minimax-active-segment="${escapeAttr(selected?.id || '')}" style="--ref-lanes:${refLaneCount}"><div class="minimax-ref-content" style="width:${timelineWidth}">${refTrack}</div></div>
+                    <div class="minimax-add-gutter minimax-ref-gutter"></div>
+                </div>
+                <div class="minimax-current-panel">
+                    <div class="minimax-current-head">
+                        <div class="minimax-current-title"><span class="minimax-current-dot"></span><b>Clip ${selectedIndex + 1}</b><span>${timeLabel(Number(selected?.start || 0))} - ${timeLabel(Number(selected?.start || 0) + segDuration)}</span></div>
+                        <div class="minimax-current-refs">
+                            ${selectedRefSummary.length ? selectedRefSummary.map(item => `<span><i data-lucide="${smartMinimaxIconForKind(item.kind)}"></i>${item.count}</span>`).join('') : '<span>No refs</span>'}
+                        </div>
+                    </div>
+                    <label class="minimax-prompt-field">
+                        <span><i data-lucide="text-cursor-input"></i>Prompt</span>
+                        <textarea data-minimax-prompt="1" placeholder="Prompt for selected clip">${escapeHtml(selected?.prompt || '')}</textarea>
+                    </label>
+                    <div class="minimax-clip-parameters">
+                        <div class="minimax-section-label"><i data-lucide="sliders-horizontal"></i><span>Clip settings</span></div>
+                        <div class="minimax-settings minimax-segment-fields">
+                            <label class="minimax-wide-setting minimax-engine-setting"><span>Engine</span><select class="minimax-engine-select" data-minimax-engine title="选择生成来源">
+                                <option value="comfyui" ${minimaxEngine === 'comfyui' ? 'selected' : ''}>ComfyUI</option>
+                                <option value="runninghub" ${minimaxEngine === 'runninghub' ? 'selected' : ''}>RunningHub</option>
+                            </select></label>
+                            <label><span>Duration</span><input type="number" min="0.5" max="60" step="0.1" data-minimax-seg-number="duration" value="${escapeAttr(segDuration)}"><b>s</b></label>
+                            <label><span>Megapixels</span><input type="number" min="0.1" max="2" step="0.1" data-minimax-seg-number="megapixels" value="${escapeAttr(megapixels)}"><b>MP</b></label>
+                            <label class="minimax-wide-setting"><span>Aspect ratio</span><select data-minimax-select="aspectRatio">${['16:9 (Widescreen)','9:16 (Portrait)','1:1 (Square)','4:3 (Standard)','3:4 (Portrait)','21:9 (Ultrawide)'].map(value => `<option value="${escapeAttr(value)}" ${value === aspectRatio ? 'selected' : ''}>${escapeHtml(value.split(' ')[0])}</option>`).join('')}</select></label>
+                            <button class="minimax-run ${node.running ? 'is-stop' : ''}" type="button" data-minimax-run="${escapeAttr(node.id)}" ${node.running ? 'disabled' : ''} title="Generate selected clip"><i data-lucide="${node.running ? 'loader-2' : 'sparkles'}"></i><span>${node.running ? 'Running' : 'Generate clip'}</span></button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>`;
+}
+
 function nodeBodyHtml(node, layout){
+    if(node.type === 'smart-minimax') return smartMinimaxBodyHtml(node);
+    if(node.type === 'smart-group') return smartGroupBodyHtml(node);
     if(node.type === 'smart-prompt') return promptNodeBodyHtml(node);
     if(node.type === 'smart-loop') return smartLoopBodyHtml(node);
     const imgs = (node.images || []).map(imageForDisplay);
@@ -5717,9 +8119,9 @@ function nodeBodyHtml(node, layout){
     if(imgs.length > 1){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
         const maxHeight = visibleRows * Number(layout.thumb || 96) + Math.max(0, visibleRows - 1) * 8;
-        return `<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px">${imgs.map((img, i) => `<div class="thumb-item ${selectedImage.nodeId === node.id && selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}">${thumbMediaHtml(img)}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`).join('')}</div>`;
+        return `<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${selectedImage.nodeId === node.id && selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`).join('')}</div>`;
     }
-    if(imgs[0]) return `<div class="image-wrap ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`;
+    if(imgs[0]) return `<div class="image-wrap has-outside-image-name ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`;
     return `<div class="node-drop" data-upload-action="files">
         <span class="upload-node-main"><i data-lucide="upload-cloud"></i></span>
         <span class="upload-node-title">${escapeHtml(tr('smart.createImportNode'))}</span>
@@ -5781,6 +8183,7 @@ function smartNodeToolbarHtml(node){
         {key:'mask', icon:'brush', label:'遮罩', enabled:canEditImage},
         {key:'brush', icon:'paintbrush', label:'画笔', enabled:canEditImage},
         {key:'grid', icon:'grid-3x3', label:gridLabel, enabled:canEditImage},
+        ...(jimengImageProviderId() ? [{key:'upscale', icon:'maximize-2', label:tr('smart.jimengUpscaleAction'), enabled:canEditImage}] : []),
         {key:'download', icon:'download', label:'下载', enabled:true}
     ];
     return `<div class="smart-node-floating-menu" data-smart-node-menu="1">${actions.map(action => `
@@ -5829,11 +8232,108 @@ function runSmartNodeToolbarAction(nodeId, action){
         openImagePreview(nodeId, index);
         return;
     }
+    if(action === 'upscale'){
+        runJimengUpscale(node, index);
+        return;
+    }
     const modeMap = {crop:'crop', outpaint:'outpaint', mask:'mask', brush:'brush', grid:'grid'};
     openImageEditor(nodeId, index);
     setImageEditMode(modeMap[action] || 'preview', true);
     if(action === 'grid' && canGridJoinCurrentNode()){
         setGridOperationMode('join');
+    }
+}
+async function runJimengUpscale(node, index){
+    node = liveSmartNode(node) || node;
+    const item = imageForDisplay(node?.images?.[index]);
+    if(!item?.url || mediaKindForItem(item) !== 'image'){ toast(tr('smart.jimengUpscaleNeedImage')); return; }
+    const providerId = jimengImageProviderId();
+    if(!providerId){ toast(tr('smart.jimengUpscaleNeedImage')); return; }
+    const resolution = JIMENG_UPSCALE_RESOLUTIONS.includes(settings.jimengUpscaleRes) ? settings.jimengUpscaleRes : '2k';
+    pushUndo();
+    const rect = nodeRect(node);
+    const target = createImageNodeAt({x:rect.x + rect.width + 220, y:rect.y + rect.height / 2}, [], {select:true, skipUndo:true});
+    target.title = 'Upscale';
+    target.runStartedAt = nowMs();
+    target.pending = 1;
+    target.running = true;
+    render();
+    try {
+        const task = await fetch('/api/canvas-image-tasks', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({prompt:`upscale ${resolution}`, provider_id:providerId, model:'', operation:'upscale', resolution_type:resolution, n:1, reference_images:[{url:item.url, name:item.name || 'upscale-input.png'}]})
+        }).then(async response => {
+            if(!response.ok) throw new Error(await response.text());
+            return response.json();
+        });
+        if(!task.task_id) throw new Error(tr('smart.errRunFailed'));
+        const live = liveSmartNode(target) || target;
+        live.pendingTasks = [{taskId:task.task_id, kind:'image', providerId, model:''}];
+        live.pending = 1;
+        live.running = false;
+        render();
+        scheduleSave();
+        await saveCanvas();
+        await resumeSmartPendingNode(live);
+    } catch(error) {
+        toast((error.message || tr('smart.errRunFailed')).slice(0, 160));
+        const live = liveSmartNode(target) || target;
+        live.running = false;
+        live.pending = 0;
+        delete live.pendingTasks;
+        if(!(live.images || []).length && !live.jimengPending) nodes = nodes.filter(item => item.id !== live.id);
+        render();
+        scheduleSave();
+    }
+}
+// 智能分组顶部小菜单：整理排列 / 预览（整组左右切换）/ 宫格拼接 / 批量下载 / 解散分组。
+// 与多图节点的 smart-node-floating-menu 同款样式与定位（选中分组时浮在卡片上方）。
+function smartGroupToolbarHtml(node){
+    if(!isSmartGroupNode(node)) return '';
+    const hasContent = (node.images || []).some(img => img?.url) || smartGroupMembers(node).length > 0;
+    const imageCount = (node.images || []).filter(img => img?.url).length;
+    const actions = [
+        {key:'arrange', icon:'layout-grid', label:'整理排列', enabled:hasContent},
+        {key:'preview', icon:'eye', label:'预览', enabled:imageCount > 0},
+        {key:'grid', icon:'grid-3x3', label:'宫格拼接', enabled:imageCount > 1},
+        {key:'download', icon:'archive', label:'批量下载', enabled:imageCount > 0},
+        {key:'ungroup', icon:'ungroup', label:'解散分组', enabled:true}
+    ];
+    return `<div class="smart-node-floating-menu" data-smart-group-menu="1">${actions.map(action => `
+        <button type="button" data-smart-group-action="${escapeAttr(action.key)}" data-node-id="${escapeAttr(node.id)}" ${action.enabled ? '' : 'disabled'} title="${escapeAttr(action.label)}">
+            <i data-lucide="${escapeAttr(action.icon)}"></i><span>${escapeHtml(action.label)}</span>
+        </button>`).join('')}</div>`;
+}
+function runSmartGroupToolbarAction(nodeId, action){
+    const group = nodes.find(n => n.id === nodeId);
+    if(!isSmartGroupNode(group)) return;
+    selectedId = nodeId;
+    selectedIds = [];
+    selectedImage = {nodeId:'', index:-1};
+    if(action === 'arrange'){
+        if(arrangeSmartGroupMembers(group)){ render(); scheduleSave(); toast('已整理分组'); }
+        else toast('分组内没有可整理的节点');
+        return;
+    }
+    if(action === 'ungroup'){ ungroupNode(nodeId); return; }
+    // 图片已收进分组（group.images），预览/下载/拼接直接复用单节点机器（分组就是一个多图容器）。
+    const imageCount = (group.images || []).filter(img => img?.url).length;
+    if(!imageCount){ toast('分组内没有图片'); return; }
+    if(action === 'preview'){
+        const first = (group.images || []).findIndex(img => img?.url);
+        openImagePreview(nodeId, Math.max(0, first));
+        return;
+    }
+    if(action === 'download'){ zipDownloadImageItems(group.title, (group.images || []).map(imageForDisplay)); return; }
+    if(action === 'grid'){
+        if(imageCount <= 1){ toast('分组至少需要 2 张图片才能宫格拼接'); return; }
+        const first = (group.images || []).findIndex(img => img?.url);
+        openImageEditor(nodeId, Math.max(0, first));
+        if(imageEditModal.classList.contains('open')){
+            setImageEditMode('grid', true);
+            setGridOperationMode('join');
+        }
+        return;
     }
 }
 function nowMs(){ return Date.now(); }
@@ -5892,18 +8392,30 @@ function render(){
     world.classList.toggle('smart-multi-selected', selectedNodeIds().length > 1);
     const composerEl = composer;
     const mediaStates = captureMediaPlaybackStates();
+    // 用户正在提示词框(contenteditable)输入时,本次重渲染不要移动 composer:
+    // 移动 DOM 节点会打断输入法合成会话,导致输入中断(即使保留焦点描边也接不上)。
+    const promptHadFocus = document.activeElement === promptInput;
     const reusableNodes = new Map();
     world.querySelectorAll('.image-node').forEach(el => {
         const node = nodes.find(n => n.id === el.dataset.id);
         if(smartNodeHasLiveMedia(node)) reusableNodes.set(node.id, el);
     });
-    const nodeHtmlEntries = nodes.map(node => {
+    const nodeHtmlEntries = nodes
+        .filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID)
+        // 分组节点先渲染（DOM 靠前→层级在下），作为成员的背板；成员渲染在后、盖在分组之上，
+        // 否则缩小分组把成员挪进卡片区域时会被分组卡片背景遮住而“消失”。
+        .slice()
+        .sort((a, b) => (isSmartGroupNode(a) ? 0 : 1) - (isSmartGroupNode(b) ? 0 : 1))
+        .map(node => {
         const imgs = node.images || [];
-        const title = node.type === 'smart-prompt' ? 'Prompt' : node.type === 'smart-loop' ? 'Loop' : (imgs.length > 1 ? 'Group' : imgs.length ? 'Image' : escapeHtml(tr('smart.createImportNode')));
+        const title = node.type === 'smart-group' ? (node.title === '万能分组' ? '智能分组' : (node.title || '智能分组')) : node.type === 'smart-prompt' ? 'Prompt' : node.type === 'smart-loop' ? 'Loop' : node.type === 'smart-minimax' ? 'MiniMax H3' : (imgs.length > 1 ? 'Group' : imgs.length ? 'Image' : escapeHtml(tr('smart.createImportNode')));
         const scale = nodeScale(node);
         const layout = imageLayout(imgs, scale, node);
         const isPrompt = node.type === 'smart-prompt';
         const isLoop = node.type === 'smart-loop';
+        const isMinimax = node.type === 'smart-minimax';
+        const isSmartGroup = node.type === 'smart-group';
+        const isCompactMember = isSmartGroupCompactMember(node);
         const isImageNode = node.type === 'smart-image' || !node.type;
         const isJimengPending = Boolean(node.jimengPending && node.jimengPending.submitId && imgs.length === 0);
         const isQueued = Boolean(node.queued && imgs.length === 0 && !node.pending && !isJimengPending);
@@ -5912,16 +8424,18 @@ function render(){
         const isGroup = isImageNode && imgs.length > 1;
         const isPending = ((node.pending || isQueued || isJimengPending) && imgs.length === 0);
         const body = nodeBodyHtml(node, layout);
-        const deleteBtn = isGroup ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
-        const hint = isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
+        const deleteBtn = (isGroup || isMinimax) ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
+        const hint = isSmartGroup ? '双击添加 · 拖入归组 · 选中后生成' : isMinimax ? 'Timeline editing' : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
+        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isMinimax ? 'minimax-smart-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
+
             <div class="node-head"><div class="node-title">${title}</div><div class="node-actions">${deleteBtn}</div></div>
-            ${!isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
-            ${smartNodeToolbarHtml(node)}
+            ${!isEmpty && !isGroup && !isMinimax ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
+            ${smartNodeToolbarHtml(node)}${smartGroupToolbarHtml(node)}
             ${runTimePillHtml(node)}
             <div class="node-body">${body}</div>
+            ${isCompactMember && (isPrompt || isLoop) ? '<div class="smart-group-member-grab" title="拖动移出分组"></div>' : ''}
             <div class="node-hint">${hint}</div>
-            ${imgs.length || node.pending || isQueued || isJimengPending || isPrompt || isLoop ? '<div class="node-resize-handle" data-resize="1"></div>' : ''}
+            ${imgs.length || node.pending || isQueued || isJimengPending || isPrompt || isLoop || isMinimax || isSmartGroup ? '<div class="node-resize-handle" data-resize="1"></div>' : ''}
             <div class="node-port port-in" data-port="in" title="input"></div>
             <div class="node-port port-out" data-port="out" title="output"></div>
         </div>`;
@@ -5940,7 +8454,9 @@ function render(){
     [...world.childNodes].forEach(child => {
         if(!keepEls.has(child)) child.remove();
     });
-    if(composerEl) world.appendChild(composerEl);
+    // 用户正在提示词框输入时不要移动 composer:移动 DOM 会打断输入法合成、中断输入。
+    // composer 已在 keepEls 中(未被移除),不重排也不影响显示(z-index 固定)。
+    if(composerEl && !promptHadFocus) world.appendChild(composerEl);
     world.insertAdjacentHTML('beforeend', renderConnections());
     nodeHtmlEntries.forEach(entry => {
         const fresh = renderedNodeEls.get(entry.node.id);
@@ -5959,6 +8475,7 @@ function render(){
     renderMinimap();
     if(window.lucide) lucide.createIcons();
     bindSmartPreviewImageFallbacks(world);
+    syncSmartSelectedImageResolution(world);
     measureSmartNodeImages();
     refreshRunTimerPills();
     return;
@@ -5972,16 +8489,17 @@ function render(){
         const layout = imageLayout(imgs, scale, node);
         const isPrompt = node.type === 'smart-prompt';
         const isLoop = node.type === 'smart-loop';
+        const isMinimax = node.type === 'smart-minimax';
         const isImageNode = node.type === 'smart-image' || !node.type;
         const isQueued = Boolean(node.queued && imgs.length === 0 && !node.pending);
         const isEmpty = isImageNode && imgs.length === 0 && !node.pending && !isQueued;
         const isGroup = isImageNode && imgs.length > 1;
         const isPending = (node.pending || isQueued) && imgs.length === 0;
         const body = nodeBodyHtml(node, layout);
-        const deleteBtn = isGroup ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
+        const deleteBtn = (isGroup || isMinimax) ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
         return `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
             <div class="node-head"><div class="node-title">${title}</div><div class="node-actions">${deleteBtn}</div></div>
-            ${!isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
+            ${!isEmpty && !isGroup && !isMinimax ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
             ${smartNodeToolbarHtml(node)}
             ${runTimePillHtml(node)}
             <div class="node-body">${body}</div>
@@ -6004,8 +8522,10 @@ function measureSmartNodeImages(){
     world.querySelectorAll('.image-node img,.image-node video').forEach(imgEl => {
         const nodeEl = imgEl.closest('.image-node');
         const itemEl = imgEl.closest('[data-image-index]');
-        const node = nodes.find(n => n.id === nodeEl?.dataset.id);
-        const index = Number(itemEl?.dataset.imageIndex ?? 0);
+        const containerNode = nodes.find(n => n.id === nodeEl?.dataset.id);
+        const targetNodeId = itemEl?.dataset.refNodeId || nodeEl?.dataset.id;
+        const index = Number(itemEl?.dataset.refImageIndex ?? itemEl?.dataset.imageIndex ?? 0);
+        const node = nodes.find(n => n.id === targetNodeId);
         const image = node?.images?.[index];
         if(imgEl.tagName?.toLowerCase() === 'img' && image?.url) bindImageProxyFallback(imgEl, image);
         if(!node || !image || image.natural_w || image.natural_h) return;
@@ -6022,12 +8542,13 @@ function measureSmartNodeImages(){
                 delete image.layout_h;
                 applyThumbDisplaySizeToElement(itemEl, image, Math.max(itemEl?.clientWidth || 0, itemEl?.clientHeight || 0));
                 updateImageResolutionBadgeElement(itemEl, image);
-                if((node.images || []).length === 1 && !node.w && !node.h){
+                if(!isSmartGroupNode(node) && (node.images || []).length === 1 && !node.w && !node.h){
                     const layout = singleImageLayout(image, node, mediaNodeDefaultScale(node));
                     node.w = layout.width;
                     node.h = layout.height;
                 }
                 updateNodeElementDuringResize(node);
+                if(containerNode && containerNode.id !== node.id) updateNodeElementDuringResize(containerNode);
                 if(isNodeSelected(node.id)) updateComposer();
                 scheduleSave();
             });
@@ -6051,12 +8572,13 @@ function measureSmartNodeImages(){
             }
             applyThumbDisplaySizeToElement(itemEl, image, Math.max(itemEl?.clientWidth || 0, itemEl?.clientHeight || 0));
             updateImageResolutionBadgeElement(itemEl, image);
-            if((node.images || []).length === 1 && !node.w && !node.h){
+            if(!isSmartGroupNode(node) && (node.images || []).length === 1 && !node.w && !node.h){
                 const layout = singleImageLayout(image, node, mediaNodeDefaultScale(node));
                 node.w = layout.width;
                 node.h = layout.height;
             }
             updateNodeElementDuringResize(node);
+            if(containerNode && containerNode.id !== node.id) updateNodeElementDuringResize(containerNode);
             if(isNodeSelected(node.id)) updateComposer();
             scheduleSave();
         };
@@ -6071,14 +8593,13 @@ function bindConnectionEvents(){
         if(el.classList.contains('conn-hit')){
             el.addEventListener('dblclick', e => {
                 e.preventDefault(); e.stopPropagation();
-                disconnectConnection(Number(el.dataset.connIndex));
+                disconnectConnections(el.dataset.connIndex);
             });
             return;
         }
         el.addEventListener('click', e => {
             e.preventDefault(); e.stopPropagation();
-            const index = Number(el.dataset.connIndex);
-            disconnectConnection(index);
+            disconnectConnections(el.dataset.connIndex);
         });
     });
 }
@@ -6111,8 +8632,41 @@ function bindPromptNodeControls(el, node){
     const textEl = el.querySelector('.prompt-node-text');
     if(textEl) {
         bindScrollableText(textEl);
-        textEl.oninput = e => { node.text = e.target.value; scheduleSave(); };
+        textEl.oninput = e => {
+            const prevExtra = promptNodeSplitExtraHeight(node);
+            node.text = e.target.value;
+            refreshPromptNodeSegmentsUi(el, node);
+            if(node.promptSplitEnabled === true){
+                syncPromptNodeHeightForSplit(node, prevExtra);
+                updateNodeElementDuringResize(node);
+            }
+            scheduleSave();
+        };
     }
+    const separatorEl = el.querySelector('.prompt-node-separator');
+    if(separatorEl) {
+        separatorEl.oninput = e => {
+            const prevExtra = promptNodeSplitExtraHeight(node);
+            node.promptSeparator = e.target.value || ';';
+            refreshPromptNodeSegmentsUi(el, node);
+            syncPromptNodeHeightForSplit(node, prevExtra);
+            updateNodeElementDuringResize(node);
+            scheduleSave();
+        };
+    }
+    const splitToggle = el.querySelector('.prompt-split-toggle');
+    if(splitToggle) splitToggle.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const prevExtra = promptNodeSplitExtraHeight(node);
+        node.promptSplitEnabled = node.promptSplitEnabled !== true;
+        if(node.promptSplitEnabled){
+            node.promptSeparator = promptNodeSeparator(node);
+        }
+        syncPromptNodeHeightForSplit(node, prevExtra);
+        render();
+        scheduleSave();
+    };
     const presetEdit = el.querySelector('.prompt-preset-edit');
     if(presetEdit) presetEdit.onclick = e => {
         e.preventDefault();
@@ -6129,7 +8683,7 @@ function bindPromptNodeControls(el, node){
             node.h = Math.max(Number(node.h) || 0, promptNodeExpandedHeight(node));
             node.w = Math.max(Number(node.w) || 0, 316);
         } else {
-            node.h = 194;
+            node.h = promptNodeMinHeight(node);
             node.w = Math.max(Number(node.w) || 0, 316);
         }
         render();
@@ -6167,6 +8721,15 @@ function bindPromptNodeControls(el, node){
         llmInstructionResizeState = {id:node.id, startY:e.clientY, startH:promptLlmInstructionHeight(node), startNodeH:promptNodeLayoutSize(node).height};
         // 拖动期间屏蔽文本框的指针/选区，否则上拉时光标滑到上方输入框会被它抢走（选中文字/失焦）。
         document.body.classList.add('smart-node-resize', 'smart-llm-instr-resize');
+        capturePendingUndo();
+    });
+    const splitResizeEl = el.querySelector('[data-prompt-split-resize]');
+    if(splitResizeEl) splitResizeEl.addEventListener('mousedown', e => {
+        if(e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        promptSplitResizeState = {id:node.id, startY:e.clientY, startH:promptNodeSplitPreviewHeight(node), startNodeH:promptNodeLayoutSize(node).height};
+        document.body.classList.add('smart-node-resize', 'smart-prompt-split-resize');
         capturePendingUndo();
     });
     const runEl = el.querySelector('.prompt-node-run');
@@ -6238,7 +8801,7 @@ function bindLoopNodeControls(el, node){
             if(btn.dataset.loopToggle === 'image') node.imageInput = !node.imageInput;
             if(btn.dataset.loopToggle === 'prompt') {
                 node.showPrompt = !node.showPrompt;
-                if(node.showPrompt && !smartLoopActivePromptFieldValues(node).length) setSmartLoopPromptFieldValues(node, [tr('smart.loopDefaultPrompt') || '现在生成第《计数》张卖点图片']);
+                if(node.showPrompt && !smartLoopInputPromptItems(node).length && !smartLoopActivePromptFieldValues(node).length) setSmartLoopPromptFieldValues(node, [smartLoopDefaultPromptText()]);
             }
             fitSmartLoopNode(node);
             render();
@@ -6320,6 +8883,580 @@ function bindLoopNodeControls(el, node){
         };
     });
 }
+function bindMinimaxNodeControls(el, node){
+    const focusMinimaxNode = () => {
+        if(selectedId === node.id && selectedIds.length === 0 && selectedImage.nodeId === '') return;
+        hideRunTimerForNode(node);
+        selectedId = node.id;
+        selectedIds = [];
+        selectedImage = {nodeId:'', index:-1};
+        if(smartCascadeAnyRunning()) smartCascadeSilentSelection = false;
+        syncSelectionUi();
+        updateComposer();
+    };
+    el.querySelectorAll('.minimax-library-list').forEach(scroller => {
+        scroller.addEventListener('wheel', e => e.stopPropagation(), {passive:true});
+    });
+    el.addEventListener('dragover', e => {
+        const zone = smartMinimaxDropZoneFromEvent(el, e);
+        if(!zone || !smartMinimaxDropAccepted(e.dataTransfer)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = smartDropDataTypes(e.dataTransfer).includes('application/x-minimax-ref') && !e.altKey ? 'move' : 'copy';
+    }, true);
+    el.addEventListener('drop', e => {
+        const zone = smartMinimaxDropZoneFromEvent(el, e);
+        if(!zone || !smartMinimaxDropAccepted(e.dataTransfer)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        focusMinimaxNode();
+        handleMinimaxTimelineDrop(el, node, e, zone);
+    }, true);
+    let minimaxDeleteRenderQueued = false;
+    const renderAfterMinimaxDelete = () => {
+        if(minimaxDeleteRenderQueued) return;
+        minimaxDeleteRenderQueued = true;
+        setTimeout(() => {
+            render();
+            scheduleSave();
+        }, 16);
+    };
+    const stopFastMinimaxButton = e => {
+        if(e.button !== undefined && e.button !== 0) return false;
+        e.preventDefault();
+        e.stopPropagation();
+        if(e.stopImmediatePropagation) e.stopImmediatePropagation();
+        focusMinimaxNode();
+        return true;
+    };
+    const bindFastMinimaxButton = (btn, action) => {
+        btn.addEventListener('pointerdown', stopFastMinimaxButton, true);
+        btn.addEventListener('mousedown', stopFastMinimaxButton, true);
+        btn.addEventListener('click', e => {
+            if(!stopFastMinimaxButton(e)) return;
+            action(e);
+        }, true);
+    };
+    el.querySelectorAll('button,input,select,textarea,video,audio').forEach(control => {
+        control.addEventListener('mousedown', e => {
+            focusMinimaxNode();
+            e.stopPropagation();
+        });
+        control.addEventListener('click', e => {
+            focusMinimaxNode();
+            e.stopPropagation();
+        });
+        control.addEventListener('dblclick', e => e.stopPropagation());
+    });
+    el.querySelectorAll('[data-minimax-engine]').forEach(select => {
+        select.onchange = e => {
+            e.stopPropagation();
+            focusMinimaxNode();
+            const nextEngine = select.value === 'runninghub' ? 'runninghub' : SMART_MINIMAX_DEFAULT_ENGINE;
+            if(nextEngine === 'runninghub'){
+                const entry = smartMinimaxRunningHubEntry(node);
+                if(!entry){
+                    select.value = smartMinimaxEngine(node);
+                    toast(`请先在 API 设置中添加「${SMART_MINIMAX_RUNNINGHUB_WORKFLOW_TITLE}」`);
+                    return;
+                }
+                node.minimaxRunningHubWorkflowId = runningHubEntryId(entry, 'workflow');
+            }
+            node.minimaxEngine = nextEngine;
+            render();
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-segment]').forEach(btn => {
+        btn.addEventListener('mousedown', e => {
+            if(e.target.closest('[data-minimax-trim]')) return;
+            focusMinimaxNode();
+            e.stopPropagation();
+        });
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            node.selectedSegmentId = btn.dataset.minimaxSegment || node.selectedSegmentId;
+            const seg = smartMinimaxSelectedSegment(node);
+            const time = smartMinimaxSetPlayheadDom(el, node, Number(seg?.start || 0) + Number(seg?.trimIn || 0));
+            smartMinimaxSetActiveSegmentDom(el, node, seg);
+            smartMinimaxSyncFormDom(el, seg);
+            smartMinimaxSyncActionDom(el, seg);
+            smartMinimaxSyncPlayerDom(el, seg, time, false);
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-trim]').forEach(handle => {
+        handle.addEventListener('mousedown', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const seg = node.segments.find(item => item.id === handle.dataset.minimaxTrimSegment) || smartMinimaxSelectedSegment(node);
+            const track = handle.closest('[data-minimax-drop-segment]');
+            if(!seg || !track) return;
+            pushUndo();
+            node.selectedSegmentId = seg.id;
+            const mode = handle.dataset.minimaxTrim;
+            const trimLeft = track.querySelector('[data-minimax-trim="left"]');
+            const trimRight = track.querySelector('[data-minimax-trim="right"]');
+            smartMinimaxSetActiveSegmentDom(el, node, seg);
+            const onMove = event => {
+                const rect = track.getBoundingClientRect();
+                const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+                const value = ratio * Math.max(0.5, Number(seg.duration || 1));
+                if(mode === 'left') seg.trimIn = Math.max(0, Math.min(value, Number(seg.trimOut || seg.duration) - 0.1));
+                else seg.trimOut = Math.max(Number(seg.trimIn || 0) + 0.1, Math.min(Number(seg.duration || 0.5), value));
+                if(trimLeft) trimLeft.style.left = `${(Number(seg.trimIn || 0) / Math.max(0.5, Number(seg.duration || 1))) * 100}%`;
+                if(trimRight) trimRight.style.left = `${(Number(seg.trimOut || seg.duration) / Math.max(0.5, Number(seg.duration || 1))) * 100}%`;
+                const time = smartMinimaxSetPlayheadDom(el, node, Number(seg.start || 0) + Number(mode === 'left' ? seg.trimIn : seg.trimOut));
+                smartMinimaxSyncPlayerDom(el, seg, time, false);
+            };
+            const onUp = () => {
+                window.removeEventListener('mousemove', onMove, true);
+                window.removeEventListener('mouseup', onUp, true);
+                scheduleSave();
+            };
+            window.addEventListener('mousemove', onMove, true);
+            window.addEventListener('mouseup', onUp, true);
+        });
+    });
+    el.querySelectorAll('[data-minimax-add-segment]').forEach(btn => {
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            pushUndo();
+            const current = smartMinimaxSelectedSegment(node);
+            const start = current ? Number(current.start || 0) + Number(current.duration || 0) : Math.max(0, Number(node.duration || 8));
+            const duration = Math.max(0.5, Number(current?.duration || node.duration || 8) || 8);
+            const seg = {id:uid('seg'), start, duration, prompt:'', refs:{image:[], video:[], audio:[]}, aspectRatio:current?.aspectRatio || node.aspectRatio || '16:9 (Widescreen)', megapixels:Number(current?.megapixels || node.megapixels || 0.4), trimIn:0, trimOut:duration, result:null, results:[]};
+            node.segments.push(seg);
+            node.selectedSegmentId = seg.id;
+            node.duration = Math.max(Number(node.duration || 0), seg.start + seg.duration);
+            render();
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-delete-segment]').forEach(btn => {
+        bindFastMinimaxButton(btn, () => {
+            if((node.segments || []).length <= 1) return;
+            pushUndo();
+            const removeId = node.selectedSegmentId;
+            node.segments = node.segments.filter(seg => seg.id !== removeId);
+            node.selectedSegmentId = node.segments[0]?.id || '';
+            smartMinimaxEnsureSegment(node);
+            smartMinimaxCompactSegments(node);
+            el.querySelectorAll('[data-minimax-segment]').forEach(item => {
+                if(item.dataset.minimaxSegment === removeId) item.remove();
+            });
+            renderAfterMinimaxDelete();
+        });
+    });
+    el.querySelectorAll('[data-minimax-segment-delete]').forEach(btn => {
+        bindFastMinimaxButton(btn, () => {
+            if((node.segments || []).length <= 1) return;
+            const removeId = btn.dataset.minimaxSegmentDelete || '';
+            if(!removeId) return;
+            pushUndo();
+            node.segments = node.segments.filter(seg => seg.id !== removeId);
+            node.selectedSegmentId = node.segments.find(seg => seg.id === node.selectedSegmentId)?.id || node.segments[0]?.id || '';
+            smartMinimaxEnsureSegment(node);
+            smartMinimaxCompactSegments(node);
+            el.querySelectorAll('[data-minimax-segment]').forEach(item => {
+                if(item.dataset.minimaxSegment === removeId) item.remove();
+            });
+            renderAfterMinimaxDelete();
+        });
+    });
+    el.querySelectorAll('[data-minimax-number]').forEach(input => {
+        const key = input.dataset.minimaxNumber;
+        input.oninput = input.onchange = e => {
+            e.stopPropagation();
+            focusMinimaxNode();
+            const value = Number(input.value);
+            if(key === 'duration') node.duration = Math.max(0.5, Math.min(60, value || 8));
+            if(key === 'megapixels') node.megapixels = Math.max(0.1, Math.min(2, value || 0.4));
+            renderDynamicParams();
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-select]').forEach(select => {
+        select.onchange = e => {
+            e.stopPropagation();
+            focusMinimaxNode();
+            const seg = smartMinimaxSelectedSegment(node);
+            if(seg) seg[select.dataset.minimaxSelect] = select.value;
+            node[select.dataset.minimaxSelect] = select.value;
+            renderDynamicParams();
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-seg-number]').forEach(input => {
+        const key = input.dataset.minimaxSegNumber;
+        input.oninput = input.onchange = e => {
+            e.stopPropagation();
+            focusMinimaxNode();
+            const seg = smartMinimaxSelectedSegment(node);
+            if(!seg) return;
+            const value = Number(input.value);
+            if(key === 'start') seg.start = Math.max(0, value || 0);
+            if(key === 'duration'){
+                seg.duration = Math.max(0.5, value || 0.5);
+                seg.trimOut = Math.min(Math.max(Number(seg.trimOut || seg.duration), Number(seg.trimIn || 0) + 0.1), seg.duration);
+            }
+            if(key === 'trimIn') seg.trimIn = Math.max(0, Math.min(value || 0, Math.max(0, Number(seg.trimOut || seg.duration) - 0.1)));
+            if(key === 'trimOut') seg.trimOut = Math.max(Number(seg.trimIn || 0) + 0.1, Math.min(Number(seg.duration || 0.5), value || Number(seg.duration || 0.5)));
+            if(key === 'megapixels'){
+                seg.megapixels = Math.max(0.1, Math.min(2, value || 0.4));
+                node.megapixels = seg.megapixels;
+            }
+            node.duration = Math.max(Number(node.duration || 0), seg.start + seg.duration);
+            renderDynamicParams();
+            scheduleSave();
+            if(e.type === 'change') render();
+        };
+    });
+    const prompt = el.querySelector('[data-minimax-prompt]');
+    if(prompt){
+        bindScrollableText(prompt);
+        prompt.oninput = e => {
+            e.stopPropagation();
+            focusMinimaxNode();
+            const seg = smartMinimaxSelectedSegment(node);
+            if(seg) seg.prompt = prompt.value;
+            scheduleSave();
+        };
+    }
+    el.querySelectorAll('[data-minimax-run]').forEach(btn => {
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            runMinimaxNode(btn.dataset.minimaxRun || node.id);
+        };
+    });
+    el.querySelectorAll('[data-minimax-play-timeline]').forEach(btn => {
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            const media = el.querySelector('[data-minimax-player]');
+            if(!node.timelinePlaying && media){
+                media.muted = Boolean(node.minimaxMuted);
+                media.play?.().catch(() => {});
+            }
+            focusMinimaxNode();
+            if(node.timelinePlaying){
+                node.timelinePlaying = false;
+                btn.innerHTML = '<i data-lucide="play"></i>';
+                smartMinimaxSyncPlayerDom(el, smartMinimaxSelectedSegment(node), Number(node.playhead || 0), false);
+                if(window.lucide) lucide.createIcons();
+                return;
+            }
+            node.timelinePlaying = true;
+            btn.innerHTML = '<i data-lucide="pause"></i>';
+            if(window.lucide) lucide.createIcons();
+            const total = smartMinimaxTimelineTotal(node);
+            const startTime = Math.min(Number(node.playhead || 0) || 0, Math.max(0, total - 0.01)) >= total - 0.01 ? 0 : (Number(node.playhead || 0) || 0);
+            const startedAt = performance.now();
+            smartMinimaxApplyTimelineTime(el, node, startTime, {syncPlayer:true, play:true});
+            const tick = now => {
+                if(!node.timelinePlaying || !el.isConnected) return;
+                const elapsed = (now - startedAt) / 1000;
+                let time = startTime + elapsed;
+                if(time >= total){
+                    time = total;
+                    node.timelinePlaying = false;
+                    btn.innerHTML = '<i data-lucide="play"></i>';
+                    if(window.lucide) lucide.createIcons();
+                }
+                smartMinimaxApplyTimelineTime(el, node, time, {syncPlayer:true, play:node.timelinePlaying});
+                if(node.timelinePlaying) requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+        };
+    });
+    el.querySelectorAll('[data-minimax-scrub-track]').forEach(track => {
+        track.addEventListener('wheel', e => {
+            if(!e.ctrlKey) return;
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const current = Math.max(1, Math.min(8, Number(node.timelineZoom || 1)));
+            const next = Math.max(1, Math.min(8, current * (e.deltaY < 0 ? 1.12 : 0.89)));
+            if(Math.abs(next - current) < 0.01) return;
+            node.timelineZoom = next;
+            render();
+            scheduleSave();
+        }, {passive:false});
+        track.addEventListener('mousedown', e => {
+            if(e.target.closest('[data-minimax-segment],button,input,select,textarea,[data-minimax-trim]')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const seek = event => {
+                const ruler = track.querySelector('.minimax-ruler') || track;
+                const content = ruler.querySelector('.minimax-track-content') || ruler;
+                const rect = ruler.getBoundingClientRect();
+                const x = (event.clientX - rect.left) + Number(ruler.scrollLeft || 0);
+                const ratio = Math.max(0, Math.min(1, x / Math.max(1, Number(content.scrollWidth || rect.width))));
+                const total = smartMinimaxTimelineTotal(node);
+                const time = ratio * total;
+                smartMinimaxApplyTimelineTime(el, node, time, {syncPlayer:true, play:false});
+            };
+            const onMove = event => {
+                event.preventDefault();
+                seek(event);
+            };
+            const onUp = () => {
+                window.removeEventListener('mousemove', onMove, true);
+                window.removeEventListener('mouseup', onUp, true);
+                scheduleSave();
+            };
+            seek(e);
+            window.addEventListener('mousemove', onMove, true);
+            window.addEventListener('mouseup', onUp, true);
+        });
+    });
+    el.querySelectorAll('[data-minimax-pane-resize]').forEach(handle => {
+        handle.addEventListener('mousedown', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const mode = handle.dataset.minimaxPaneResize;
+            const startY = e.clientY;
+            const startX = e.clientX;
+            const startPreview = Math.max(130, Math.min(760, Number(node.minimaxPreviewH || 190)));
+            const startVideo = Math.max(44, Math.min(160, Number(node.minimaxVideoTrackH || 70)));
+            const startRef = Math.max(28, Math.min(160, Number(node.minimaxRefLaneH || 42)));
+            const startLibraryW = Math.max(178, Math.min(420, Number(node.minimaxLibraryW || 178)));
+            const main = el.querySelector('.minimax-wb-main');
+            const body = el.querySelector('.minimax-wb-body');
+            const onMove = event => {
+                const dy = (event.clientY - startY) / Math.max(0.1, viewport.scale || 1);
+                const dx = (event.clientX - startX) / Math.max(0.1, viewport.scale || 1);
+                if(mode === 'library'){
+                    node.minimaxLibraryW = Math.max(178, Math.min(420, Math.round(startLibraryW + dx)));
+                    body?.style.setProperty('--minimax-library-w', `${node.minimaxLibraryW}px`);
+                } else if(mode === 'preview'){
+                    node.minimaxPreviewH = Math.max(130, Math.min(760, Math.round(startPreview + dy)));
+                    main?.style.setProperty('--minimax-preview-h', `${node.minimaxPreviewH}px`);
+                } else if(mode === 'video'){
+                    node.minimaxVideoTrackH = Math.max(44, Math.min(160, Math.round(startVideo + dy)));
+                    main?.style.setProperty('--minimax-video-h', `${node.minimaxVideoTrackH}px`);
+                } else if(mode === 'refs'){
+                    node.minimaxRefLaneH = Math.max(28, Math.min(160, Math.round(startRef + dy)));
+                    const lanes = Math.max(1, Number(el.querySelector('.minimax-ref-track')?.style.getPropertyValue('--ref-lanes')) || 1);
+                    const nextRefH = Math.max(72, lanes * node.minimaxRefLaneH);
+                    main?.style.setProperty('--minimax-ref-lane-h', `${node.minimaxRefLaneH}px`);
+                    main?.style.setProperty('--minimax-ref-h', `${nextRefH}px`);
+                }
+            };
+            const onUp = () => {
+                window.removeEventListener('mousemove', onMove, true);
+                window.removeEventListener('mouseup', onUp, true);
+                scheduleSave();
+            };
+            window.addEventListener('mousemove', onMove, true);
+            window.addEventListener('mouseup', onUp, true);
+        });
+    });
+    el.querySelectorAll('[data-minimax-result-delete]').forEach(btn => {
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const seg = smartMinimaxSelectedSegment(node);
+            if(!seg?.result) return;
+            pushUndo();
+            seg.result = null;
+            render();
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-ref-thumb-delete]').forEach(btn => {
+        bindFastMinimaxButton(btn, () => {
+            const [segId, rawIndex] = String(btn.dataset.minimaxRefThumbDelete || '').split(':');
+            const index = Number(rawIndex);
+            const seg = node.segments.find(item => item.id === segId);
+            if(!seg || !Array.isArray(seg.refItems) || !Number.isFinite(index)) return;
+            const removed = seg.refItems[index];
+            pushUndo();
+            node.selectedSegmentId = seg.id;
+            seg.refItems.splice(index, 1);
+            if(removed?.url) {
+                ['image','video','audio'].forEach(kind => {
+                    if(Array.isArray(seg.refs?.[kind])) seg.refs[kind] = seg.refs[kind].filter(ref => ref?.url !== removed.url);
+                });
+            }
+            const clip = btn.closest('.minimax-ref-clip');
+            if(clip) {
+                clip.classList.remove('has-ref');
+                clip.classList.add('is-empty');
+                clip.style.opacity = '.32';
+            }
+            renderAfterMinimaxDelete();
+        });
+    });
+    el.querySelectorAll('[data-minimax-export-selected]').forEach(btn => {
+        btn.onclick = async e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const seg = smartMinimaxSelectedSegment(node);
+            if(!seg?.result?.url) return;
+            const duration = Number(seg.duration || 0) || 0;
+            const start = Number(seg.trimIn || 0) || 0;
+            const end = Number(seg.trimOut || duration) || duration;
+            if(start <= 0 && (!end || end >= duration)) downloadPreviewFile(seg.result);
+            else await exportMinimaxTimeline(node, {selectedOnly:true});
+        };
+    });
+    el.querySelectorAll('[data-minimax-export-full]').forEach(btn => {
+        btn.onclick = async e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            await exportMinimaxTimeline(node);
+        };
+    });
+    el.querySelectorAll('[data-minimax-use-material]').forEach(btn => {
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const item = node.materials?.[Number(btn.dataset.minimaxUseMaterial)];
+            const seg = smartMinimaxSelectedSegment(node);
+            if(!item?.url || !seg) return;
+            pushUndo();
+            smartMinimaxSetSegmentResult(node, seg, item);
+            render();
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-download-material]').forEach(btn => {
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const item = node.materials?.[Number(btn.dataset.minimaxDownloadMaterial)];
+            if(item?.url) downloadPreviewFile(item);
+        };
+    });
+    el.querySelectorAll('[data-minimax-material]').forEach(card => {
+        card.addEventListener('mousedown', e => {
+            if(e.target.closest('[data-minimax-download-material], [data-minimax-use-material]')) return;
+            focusMinimaxNode();
+            e.stopPropagation();
+        });
+        card.addEventListener('dragstart', e => {
+            focusMinimaxNode();
+            e.dataTransfer.effectAllowed = 'copy';
+            e.dataTransfer.setData('application/x-minimax-material', JSON.stringify({nodeId:node.id, index:Number(card.dataset.minimaxMaterial)}));
+            const item = node.materials?.[Number(card.dataset.minimaxMaterial)];
+            if(item?.url) e.dataTransfer.setData('text/plain', item.url);
+        });
+    });
+    el.querySelectorAll('[data-minimax-asset]').forEach(card => {
+        card.addEventListener('mousedown', e => {
+            focusMinimaxNode();
+            e.stopPropagation();
+        });
+        card.addEventListener('dragstart', e => {
+            focusMinimaxNode();
+            e.dataTransfer.effectAllowed = 'copy';
+            e.dataTransfer.setData('application/x-minimax-asset', JSON.stringify({nodeId:node.id, index:Number(card.dataset.minimaxAsset), copy:Boolean(e.altKey)}));
+            const item = node.assetRefs?.[Number(card.dataset.minimaxAsset)];
+            if(item?.url) e.dataTransfer.setData('text/plain', item.url);
+        });
+    });
+    el.querySelectorAll('[data-minimax-toggle-mute]').forEach(btn => {
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            node.minimaxMuted = !Boolean(node.minimaxMuted);
+            const media = el.querySelector('[data-minimax-player]');
+            if(media) media.muted = node.minimaxMuted;
+            btn.title = node.minimaxMuted ? 'Unmute' : 'Mute';
+            btn.innerHTML = `<i data-lucide="${node.minimaxMuted ? 'volume-x' : 'volume-2'}"></i>`;
+            if(window.lucide) lucide.createIcons();
+            scheduleSave();
+        };
+    });
+    el.querySelectorAll('[data-minimax-ref-drag]').forEach(card => {
+        card.addEventListener('mousedown', e => {
+            if(e.target.closest('[data-minimax-ref-thumb-delete]')) return;
+            focusMinimaxNode();
+            e.stopPropagation();
+        });
+        card.addEventListener('dragstart', e => {
+            focusMinimaxNode();
+            const [segmentId, rawIndex] = String(card.dataset.minimaxRefDrag || '').split(':');
+            const index = Number(rawIndex);
+            const seg = node.segments.find(item => item.id === segmentId);
+            const item = seg?.refItems?.[index];
+            if(!item?.url) return;
+            e.dataTransfer.effectAllowed = 'copyMove';
+            e.dataTransfer.setData('application/x-minimax-ref', JSON.stringify({nodeId:node.id, segmentId, index, copy:Boolean(e.altKey)}));
+            e.dataTransfer.setData('text/plain', item.url);
+        });
+    });
+    el.querySelectorAll('[data-minimax-add-segment]').forEach(btn => {
+        btn.addEventListener('mousedown', e => {
+            e.stopPropagation();
+        });
+    });
+    el.querySelectorAll('[data-minimax-drop-segment], [data-minimax-drop-result], [data-minimax-scrub-track], [data-minimax-ref-track], [data-minimax-player-stage], [data-minimax-asset-library]').forEach(target => {
+        target.addEventListener('dragover', e => {
+            const types = smartDropDataTypes(e.dataTransfer);
+            if(hasSmartImageDropData(e.dataTransfer) || hasSmartAssetDrag(e.dataTransfer) || types.includes('application/x-minimax-material') || types.includes('application/x-minimax-asset') || types.includes('application/x-minimax-ref')){
+                e.preventDefault();
+                e.dataTransfer.dropEffect = types.includes('application/x-minimax-ref') && !e.altKey ? 'move' : 'copy';
+            }
+        });
+        target.addEventListener('drop', async e => {
+            e.preventDefault();
+            e.stopPropagation();
+            focusMinimaxNode();
+            const dropTarget = e.target?.closest?.('[data-minimax-drop-segment]') || target;
+            const intoRefTrack = Boolean(target.closest?.('[data-minimax-ref-track],.minimax-ref-clip,.minimax-ref-label,.minimax-ref-gutter') || target.matches?.('[data-minimax-ref-track],.minimax-ref-label,.minimax-ref-gutter') || target.classList?.contains('minimax-ref-clip'));
+            const seg = smartMinimaxSegmentFromDropTarget(node, dropTarget, e) || (intoRefTrack ? smartMinimaxSelectedSegment(node) : null);
+            const items = await smartMinimaxDropItemsFromEvent(e);
+            const item = items.find(entry => ['video','image','audio'].includes(mediaKindForItem(entry))) || items[0];
+            if(!seg || !item?.url) return;
+            pushUndo();
+            node.selectedSegmentId = seg.id;
+            const types = smartDropDataTypes(e.dataTransfer);
+            const intoAssetLibrary = Boolean(target.closest?.('[data-minimax-asset-library]') || target.matches?.('[data-minimax-asset-library]'));
+            const intoVideoTrack = Boolean(target.closest?.('.minimax-video-track,.minimax-tl-clip') || target.classList?.contains('minimax-video-track') || target.classList?.contains('minimax-tl-clip'));
+            if(intoAssetLibrary){
+                smartMinimaxAddLibraryRefs(node, [item]);
+            } else if(types.includes('application/x-minimax-material') && !intoRefTrack && intoVideoTrack) {
+                smartMinimaxSetSegmentResult(node, seg, item);
+            } else {
+                const added = smartMinimaxAddSegmentRefs(node, seg, [item]);
+                const drag = item.__minimaxDrag;
+                const copyRef = e.altKey || Boolean(drag?.copy);
+                if(added && drag && !copyRef && drag.segmentId !== seg.id){
+                    const source = nodes.find(n => n.id === drag.nodeId && n.type === 'smart-minimax');
+                    const sourceSeg = source?.segments?.find(entry => entry.id === drag.segmentId);
+                    const existing = sourceSeg?.refItems?.[Number(drag.index)];
+                    if(existing?.url === item.url) {
+                        sourceSeg.refItems.splice(Number(drag.index), 1);
+                        ['image','video','audio'].forEach(kind => {
+                            if(Array.isArray(sourceSeg.refs?.[kind])) sourceSeg.refs[kind] = sourceSeg.refs[kind].filter(ref => ref?.url !== item.url);
+                        });
+                    }
+                }
+            }
+            render();
+            scheduleSave();
+        });
+    });
+}
+
 function bindScrollableText(el){
     if(!el || el.dataset.scrollBound === '1') return;
     el.dataset.scrollBound = '1';
@@ -6477,6 +9614,17 @@ function bindNodeEvents(){
         const nodeForControls = nodes.find(n => n.id === id);
         if(nodeForControls?.type === 'smart-prompt') bindPromptNodeControls(el, nodeForControls);
         if(nodeForControls?.type === 'smart-loop') bindLoopNodeControls(el, nodeForControls);
+        if(nodeForControls?.type === 'smart-minimax') bindMinimaxNodeControls(el, nodeForControls);
+        if(nodeForControls?.type === 'smart-group') {
+            el.ondblclick = e => {
+                e.preventDefault();
+                e.stopPropagation();
+                selectedId = id;
+                selectedIds = [];
+                selectedImage = {nodeId:'', index:-1};
+                openCreateMenu(e, {groupId:id});
+            };
+        }
         el.onclick = e => {
             e.stopPropagation();
             if(Date.now() < suppressNodeClickUntil) return;
@@ -6494,7 +9642,7 @@ function bindNodeEvents(){
             }
             render();
         };
-        el.ondblclick = e => e.stopPropagation();
+        if(nodeForControls?.type !== 'smart-group') el.ondblclick = e => e.stopPropagation();
         const nodeDrop = el.querySelector('.node-drop');
         nodeDrop?.addEventListener('mousedown', e => {
             if(e.button !== 0) return;
@@ -6530,6 +9678,14 @@ function bindNodeEvents(){
                 runSmartNodeToolbarAction(btn.dataset.nodeId || id, btn.dataset.smartNodeAction);
             });
         });
+        el.querySelectorAll('[data-smart-group-action]').forEach(btn => {
+            btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                runSmartGroupToolbarAction(btn.dataset.nodeId || id, btn.dataset.smartGroupAction);
+            });
+        });
         el.querySelectorAll('[data-jimeng-query]').forEach(btn => {
             btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
             btn.addEventListener('click', e => {
@@ -6555,6 +9711,29 @@ function bindNodeEvents(){
                 deleteImage(id, Number(btn.dataset.imageIndex));
             });
         });
+        el.querySelectorAll('.image-name-badge').forEach(badge => {
+            const item = badge.closest('[data-image-index]');
+            const targetNodeId = item?.dataset.refNodeId || id;
+            const imageIndex = Number(item?.dataset.refImageIndex ?? item?.dataset.imageIndex ?? 0);
+            badge.addEventListener('mousedown', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+            }, true);
+            badge.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+            }, true);
+            badge.addEventListener('dblclick', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                clearImageClickTimer();
+                suppressImageClickUntil = Date.now() + 260;
+                renameSmartNodeImage(targetNodeId, imageIndex);
+            }, true);
+        });
         el.querySelectorAll('.smart-video-play').forEach(btn => {
             btn.addEventListener('mousedown', e => {
                 e.preventDefault();
@@ -6566,8 +9745,9 @@ function bindNodeEvents(){
                 e.stopPropagation();
                 e.stopImmediatePropagation();
                 const item = btn.closest('[data-image-index]');
-                const imageIndex = Number(item?.dataset.imageIndex || 0);
-                const owner = nodes.find(n => n.id === id);
+                const targetNodeId = item?.dataset.refNodeId || id;
+                const imageIndex = Number(item?.dataset.refImageIndex ?? item?.dataset.imageIndex ?? 0);
+                const owner = nodes.find(n => n.id === targetNodeId);
                 if(mediaKindForItem(owner?.images?.[imageIndex] || {}) !== 'video') return;
                 clearImageClickTimer();
                 suppressImageClickUntil = Date.now() + 260;
@@ -6576,43 +9756,48 @@ function bindNodeEvents(){
             }, true);
         });
         el.querySelectorAll('.thumb-item,.image-wrap').forEach(item => {
+            const thumbTarget = () => {
+                const targetNodeId = item.dataset.refNodeId || id;
+                const imageIndex = Number(item.dataset.refImageIndex ?? item.dataset.imageIndex ?? 0);
+                const owner = nodes.find(n => n.id === targetNodeId);
+                return {targetNodeId, imageIndex, owner, image:owner?.images?.[imageIndex]};
+            };
             item.setAttribute('draggable', 'false');
             item.addEventListener('dragstart', e => {
                 e.preventDefault();
             });
             item.addEventListener('mousedown', e => {
                 if(e.target.closest('video,audio')) return;
-                if(e.button !== 0 || e.target.closest('.image-delete')) return;
+                if(e.button !== 0 || e.target.closest('.image-delete,.image-name-badge')) return;
                 if(e.detail < 2) return;
                 e.preventDefault();
                 e.stopPropagation();
                 e.stopImmediatePropagation();
                 clearImageClickTimer();
                 suppressImageClickUntil = Date.now() + 260;
-                const imageIndex = Number(item.dataset.imageIndex || 0);
-                const owner = nodes.find(n => n.id === id);
-                if(mediaKindForItem(owner?.images?.[imageIndex] || {}) === 'video'){
+                const target = thumbTarget();
+                if(mediaKindForItem(target.image || {}) === 'video'){
                     smartActivateVideoPreview(item);
                     return;
                 }
                 selectedId = id;
                 selectedIds = [];
-                selectedImage = {nodeId:id, index:imageIndex};
-                openImagePreview(id, imageIndex);
+                selectedImage = {nodeId:target.targetNodeId, index:target.imageIndex};
+                openImagePreviewSmart(target.targetNodeId, target.imageIndex);
             }, true);
             item.addEventListener('click', e => {
                 if(e.target.closest('video,audio')) return;
-                if(e.target.closest('.image-delete')) return;
+                if(e.target.closest('.image-delete,.image-name-badge')) return;
                 e.preventDefault();
                 e.stopPropagation();
                 e.stopImmediatePropagation();
                 if(Date.now() < suppressImageClickUntil) return;
-                const imageIndex = Number(item.dataset.imageIndex || 0);
+                const target = thumbTarget();
                 const owner = nodes.find(n => n.id === id);
-                if(mediaKindForItem(owner?.images?.[imageIndex] || {}) === 'video'){
+                if(mediaKindForItem(target.image || {}) === 'video'){
                     clearImageClickTimer();
                     suppressImageClickUntil = Date.now() + 260;
-                    hideRunTimerForNode(owner);
+                    hideRunTimerForNode(target.owner || owner);
                     smartActivateVideoPreview(item);
                     return;
                 }
@@ -6621,55 +9806,57 @@ function bindNodeEvents(){
                     suppressImageClickUntil = Date.now() + 260;
                     selectedId = id;
                     selectedIds = [];
-                    selectedImage = {nodeId:id, index:imageIndex};
-                    openImagePreview(id, imageIndex);
+                    selectedImage = {nodeId:target.targetNodeId, index:target.imageIndex};
+                    openImagePreviewSmart(target.targetNodeId, target.imageIndex);
                     return;
                 }
                 clearImageClickTimer();
                 imageClickTimer = setTimeout(() => {
                     imageClickTimer = null;
                 hideRunTimerForNode(owner);
-                const isGroupOwner = (owner?.images || []).length > 1;
                 selectedId = id;
                 selectedIds = [];
-                // 分组内的图片单击不再"穿透"到具体图片：保持节点级 composer
-                selectedImage = isGroupOwner
-                    ? {nodeId:'', index:-1}
-                    : {nodeId:id, index:imageIndex};
+                // Composer 绑定节点本身；这里记录图层焦点，用于交叠时置顶和工具栏目标。
+                selectedImage = {nodeId:target.targetNodeId, index:target.imageIndex};
                     if(smartCascadeAnyRunning()) smartCascadeSilentSelection = false;
                     syncSelectionUi();
-                    updateComposer();
+                    scheduleComposerUpdate(180);
                 }, 220);
             });
         item.addEventListener('dblclick', e => {
             if(e.target.closest('video,audio')) return;
-            if(e.target.closest('.image-delete')) return;
+            if(e.target.closest('.image-delete,.image-name-badge')) return;
             e.preventDefault();
             e.stopPropagation();
             e.stopImmediatePropagation();
             clearImageClickTimer();
             suppressImageClickUntil = Date.now() + 260;
-            const imageIndex = Number(item.dataset.imageIndex || 0);
-            const owner = nodes.find(n => n.id === id);
-            if(mediaKindForItem(owner?.images?.[imageIndex] || {}) === 'video'){
+            const target = thumbTarget();
+            if(mediaKindForItem(target.image || {}) === 'video'){
                 smartActivateVideoPreview(item);
                 return;
             }
             selectedId = id;
             selectedIds = [];
-            selectedImage = {nodeId:id, index:imageIndex};
-            openImagePreview(id, imageIndex);
+            selectedImage = {nodeId:target.targetNodeId, index:target.imageIndex};
+            openImagePreviewSmart(target.targetNodeId, target.imageIndex);
         }, true);
         });
-        el.querySelectorAll('.thumb-item').forEach(item => {
+        el.querySelectorAll('.thumb-item,.smart-group-single-thumb').forEach(item => {
             item.addEventListener('mousedown', e => {
                 if(e.target.closest('video,audio')) return;
                 if(e.button !== 0 || e.target.closest('.mini-x')) return;
                 if(e.detail >= 2) return;
                 const node = nodes.find(n => n.id === id);
-                if(!node || (node.images || []).length <= 1) return;
+                const refNodeId = item.dataset.refNodeId || '';
+                if(refNodeId && refNodeId !== id) return;
+                if(!node) return;
+                const imgIndex = Number(item.dataset.imageIndex || 0);
+                if(isSmartGroupNode(node)){
+                    if(!node.images?.[imgIndex]) return;
+                } else if((node.images || []).length <= 1) return;
                 e.preventDefault(); e.stopPropagation();
-                thumbDragState = {nodeId:id, imgIndex:Number(item.dataset.imageIndex || 0), startX:e.clientX, startY:e.clientY, detached:false};
+                thumbDragState = {nodeId:id, imgIndex, startX:e.clientX, startY:e.clientY, detached:false};
                 capturePendingUndo();
             });
         });
@@ -6680,19 +9867,40 @@ function bindNodeEvents(){
             if(!node) return;
             const rect = nodeRect(node);
             resizeState = {id, startX:e.clientX, startY:e.clientY, startW:rect.width, startH:rect.height};
+            // 分组缩放：记录本次手势开始时所有成员的位置/尺寸快照与起始缩放，缩放过程按相对快照的比例实时计算，
+            // 整体等比缩放+重排。用快照而非持久基准，移动成员后再缩放也不会回退到旧位置。
+            if(isSmartGroupNode(node)){
+                resizeState.startZoom = smartGroupZoom(node);
+                const gx0 = Number(node.x) || 0, gy0 = Number(node.y) || 0;
+                let maxR = gx0, maxB = gy0, hasM = false;
+                resizeState.members = smartGroupMembers(node).map(m => {
+                    const r = nodeRect(m);
+                    const sx = Number(m.x) || 0, sy = Number(m.y) || 0, sw = Number(r.width) || 0, sh = Number(r.height) || 0;
+                    hasM = true; maxR = Math.max(maxR, sx + sw); maxB = Math.max(maxB, sy + sh);
+                    return {id:m.id, sx, sy, sw, sh, isImage:isSmartImageNode(m)};
+                });
+                // 记录“贴合内容时的框尺寸”作为缩放映射基准（而不是当前可能含留白的框宽），
+                // 这样从放大很多的框往回缩时，框是线性跟随手柄缩小、而不是一下子跳到内容边缘。
+                resizeState.contentFitW = hasM ? Math.max(1, maxR - gx0 + 16) : (rect.width || 1);
+                resizeState.contentFitH = hasM ? Math.max(1, maxB - gy0 + 16) : (rect.height || 1);
+            }
             document.body.classList.add('smart-node-resize');
             capturePendingUndo();
         });
         const beginNodeDrag = e => {
-            if(e.button !== 0 || e.target.closest('.mini-x, .smart-node-floating-menu, .node-resize-handle, .thumb-item, .node-port, select, input, button')) return;
+            if(e.button !== 0 || e.target.closest('.mini-x, .smart-node-floating-menu, .node-resize-handle, .thumb-item, .node-port, .prompt-node-control, select, input, textarea, button')) return;
             if(e.target.closest('.prompt-node-pill, textarea:not(.prompt-node-text)')) return;
             e.preventDefault(); e.stopPropagation();
             window.getSelection?.()?.removeAllRanges?.();
             if(document.activeElement?.blur) document.activeElement.blur();
             let node = nodes.find(n => n.id === id);
             if(!node) return;
-            if(e.altKey) node = duplicateForAltDrag(node);
-            const dragIds = selectedIds.includes(node.id) ? selectedIds.slice() : [node.id];
+            if(e.altKey) node = duplicateForAltDrag(node, e.shiftKey);
+            let dragIds = selectedIds.includes(node.id) ? selectedIds.slice() : [node.id];
+            if(isSmartGroupNode(node)){
+                const memberIds = smartGroupMembers(node).map(member => member.id);
+                dragIds = Array.from(new Set([...dragIds, ...memberIds]));
+            }
             const group = dragIds.map(dragId => {
                 const n = nodes.find(x => x.id === dragId);
                 return n ? {id:n.id, ox:Number(n.x) || 0, oy:Number(n.y) || 0} : null;
@@ -6755,9 +9963,11 @@ function dragConnectTargetFor(sourceNode, point=lastMouseWorld){
 function canAutoConnectDraggedNode(sourceNode, targetNode){
     if(!sourceNode || !targetNode || sourceNode.id === targetNode.id) return false;
     if(isHistoryGroupNode(sourceNode) || isHistoryGroupNode(targetNode)) return false;
+    if(isSmartGroupNode(targetNode)) return false;
     if(isSmartImageNode(sourceNode)) return isSmartImageNode(targetNode) || targetNode.type === 'smart-loop' || targetNode.type === 'smart-prompt';
     if(sourceNode.type === 'smart-prompt') return isSmartImageNode(targetNode) || targetNode.type === 'smart-loop';
     if(sourceNode.type === 'smart-loop') return isSmartImageNode(targetNode);
+    if(sourceNode.type === 'smart-group') return isSmartImageNode(targetNode) || targetNode.type === 'smart-loop';
     return false;
 }
 function restoreDraggedNodePosition(){
@@ -6769,6 +9979,18 @@ function restoreDraggedNodePosition(){
             n.y = item.oy;
         }
     });
+}
+function pruneSmartGroupMembershipsForNode(node){
+    if(!node || !node.id) return false;
+    // 节点拖出分组：从所有分组移除自己（保持当前尺寸，不自动放大）。
+    // 分组合并已改为“释放被拖分组、只并入其成员”，所以这里只需处理单个节点的退组。
+    let changed = false;
+    nodes.forEach(group => {
+        if(!isSmartGroupNode(group) || !Array.isArray(group.items) || !group.items.includes(node.id)) return;
+        group.items = group.items.filter(id => id !== node.id);
+        changed = true;
+    });
+    return changed;
 }
 function clearDropHighlight(){
     world.querySelectorAll('.image-node.drop-target').forEach(el => el.classList.remove('drop-target'));
@@ -6789,6 +10011,7 @@ function deleteNode(id){
     if(canvas) canvas.connections = (canvas.connections || []).filter(c => !deleteIds.has(c.from) && !deleteIds.has(c.to));
     nodes.forEach(node => {
         if(Array.isArray(node.inputNodeIds)) node.inputNodeIds = node.inputNodeIds.filter(inputId => !deleteIds.has(inputId));
+        if(isSmartGroupNode(node) && Array.isArray(node.items)) node.items = node.items.filter(itemId => !deleteIds.has(itemId));
     });
     if(selectedId === id) selectedId = '';
     selectedIds = selectedIds.filter(selected => !deleteIds.has(selected));
@@ -6825,22 +10048,127 @@ function deleteNodeFromButton(id){
     deleteNode(id);
 }
 function disconnectConnection(index){
+    disconnectConnections([index]);
+}
+// 断开一条或多条连线（合并到分组的连线会一次性断开其下所有成员连线）。spec 可为索引数组或逗号分隔字符串。
+function disconnectConnections(spec){
     if(!canvas || !Array.isArray(canvas.connections)) return;
-    const conn = canvas.connections[index];
-    if(!conn) return;
+    const indices = (Array.isArray(spec) ? spec : String(spec).split(','))
+        .map(v => Number(v))
+        .filter(n => Number.isInteger(n) && n >= 0 && n < canvas.connections.length);
+    if(!indices.length) return;
+    const set = new Set(indices);
+    const removed = canvas.connections.filter((_, i) => set.has(i));
+    if(!removed.length) return;
     pushUndo();
-    canvas.connections.splice(index, 1);
-    const toNode = nodes.find(n => n.id === conn.to);
-    if(toNode && Array.isArray(toNode.inputNodeIds)){
-        toNode.inputNodeIds = toNode.inputNodeIds.filter(id => id !== conn.from);
-    }
-    if(toNode && ['input','flow'].includes(conn.kind || 'flow')) clearDetachedRunInputRefs(toNode);
-    if((conn.kind || 'flow') === 'history'){
-        const group = nodes.find(n => n.id === conn.to && isHistoryGroupNode(n) && n.historyFor === conn.from);
-        demoteHistoryGroupNode(group);
-    }
+    canvas.connections = canvas.connections.filter((_, i) => !set.has(i));
+    removed.forEach(conn => {
+        const toNode = nodes.find(n => n.id === conn.to);
+        if(toNode && Array.isArray(toNode.inputNodeIds)){
+            toNode.inputNodeIds = toNode.inputNodeIds.filter(id => id !== conn.from);
+        }
+        const stillConnected = (canvas.connections || []).some(item => item.from === conn.from && item.to === conn.to && ['input','flow'].includes(item.kind || 'flow'));
+        if(toNode?.type === 'smart-minimax' && !stillConnected) smartMinimaxDetachSourceRefs(toNode, conn.from);
+        if(toNode && ['input','flow'].includes(conn.kind || 'flow')) clearDetachedRunInputRefs(toNode);
+        if((conn.kind || 'flow') === 'history'){
+            const group = nodes.find(n => n.id === conn.to && isHistoryGroupNode(n) && n.historyFor === conn.from);
+            demoteHistoryGroupNode(group);
+        }
+    });
     render();
     scheduleSave();
+}
+function connectionIndexSpecFromPoint(clientX, clientY){
+    const el = document.elementFromPoint(clientX, clientY);
+    const connEl = el?.closest?.('[data-conn-index]');
+    return connEl?.dataset?.connIndex || '';
+}
+function eraseConnectionsAtClientPoint(clientX, clientY){
+    if(!connectionEraseState || !canvas || !Array.isArray(canvas.connections)) return false;
+    const spec = connectionIndexSpecFromPoint(clientX, clientY);
+    if(!spec) return false;
+    const indices = String(spec).split(',')
+        .map(v => Number(v))
+        .filter(n => Number.isInteger(n) && n >= 0 && n < canvas.connections.length && !connectionEraseState.indices.has(n));
+    if(!indices.length) return false;
+    indices.forEach(index => connectionEraseState.indices.add(index));
+    connectionEraseState.started = true;
+    connectionEraseState.count = connectionEraseState.indices.size;
+    world.querySelectorAll('[data-conn-index]').forEach(el => {
+        const hasHit = String(el.dataset.connIndex || '').split(',').some(v => connectionEraseState.indices.has(Number(v)));
+        if(hasHit) el.classList.add('conn-erasing-mark');
+    });
+    return true;
+}
+function finishConnectionErase(){
+    if(!connectionEraseState || !canvas || !Array.isArray(canvas.connections)) return false;
+    const set = new Set(connectionEraseState.indices || []);
+    if(!set.size) return false;
+    const removed = canvas.connections.filter((_, i) => set.has(i));
+    if(!removed.length) return false;
+    pushUndo();
+    canvas.connections = canvas.connections.filter((_, i) => !set.has(i));
+    removed.forEach(conn => {
+        const toNode = nodes.find(n => n.id === conn.to);
+        if(toNode && Array.isArray(toNode.inputNodeIds)){
+            toNode.inputNodeIds = toNode.inputNodeIds.filter(id => id !== conn.from);
+        }
+        const stillConnected = (canvas.connections || []).some(item => item.from === conn.from && item.to === conn.to && ['input','flow'].includes(item.kind || 'flow'));
+        if(toNode?.type === 'smart-minimax' && !stillConnected) smartMinimaxDetachSourceRefs(toNode, conn.from);
+        if(toNode && ['input','flow'].includes(conn.kind || 'flow')) clearDetachedRunInputRefs(toNode);
+        if((conn.kind || 'flow') === 'history'){
+            const group = nodes.find(n => n.id === conn.to && isHistoryGroupNode(n) && n.historyFor === conn.from);
+            demoteHistoryGroupNode(group);
+        }
+    });
+    render();
+    return true;
+}
+function eraseConnectionsAtPoint(event){
+    return eraseConnectionsAtClientPoint(event.clientX, event.clientY);
+}
+function eraseConnectionsAlongPointer(event){
+    if(!connectionEraseState) return false;
+    const lastX = Number.isFinite(connectionEraseState.lastX) ? connectionEraseState.lastX : event.clientX;
+    const lastY = Number.isFinite(connectionEraseState.lastY) ? connectionEraseState.lastY : event.clientY;
+    const dx = event.clientX - lastX;
+    const dy = event.clientY - lastY;
+    const steps = Math.max(1, Math.min(12, Math.ceil(Math.hypot(dx, dy) / 8)));
+    let changed = false;
+    for(let i = 1; i <= steps; i++){
+        const t = i / steps;
+        changed = eraseConnectionsAtClientPoint(lastX + dx * t, lastY + dy * t) || changed;
+    }
+    connectionEraseState.lastX = event.clientX;
+    connectionEraseState.lastY = event.clientY;
+    return changed;
+}
+function ensureConnectionEraseTrail(){
+    let svg = shell.querySelector(':scope > svg.connection-erase-trail');
+    if(svg) return svg;
+    svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'connection-erase-trail');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.innerHTML = '<path class="connection-erase-trail-glow" fill="none"></path><path class="connection-erase-trail-line" fill="none"></path>';
+    shell.appendChild(svg);
+    return svg;
+}
+function updateConnectionEraseTrail(event){
+    if(!connectionEraseState) return;
+    const p = shellPoint(event);
+    connectionEraseState.trail = [...(connectionEraseState.trail || []), p].slice(-80);
+    const points = connectionEraseState.trail;
+    const svg = ensureConnectionEraseTrail();
+    const rect = shell.getBoundingClientRect();
+    svg.setAttribute('viewBox', `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
+    const d = points.map((pt, index) => `${index ? 'L' : 'M'}${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ');
+    svg.querySelectorAll('path').forEach(path => path.setAttribute('d', d));
+}
+function clearConnectionEraseTrail(){
+    const svg = shell.querySelector(':scope > svg.connection-erase-trail');
+    if(!svg) return;
+    svg.classList.add('fading');
+    setTimeout(() => svg.remove(), 180);
 }
 function connectionMidpoint(conn){
     const fromNode = nodes.find(n => n.id === conn?.from);
@@ -6893,7 +10221,7 @@ function updateLoopInsertPreview(){
     const nextPreview = next ? {index:next.index} : null;
     const changed = (loopInsertPreview?.index ?? -1) !== (nextPreview?.index ?? -1);
     loopInsertPreview = nextPreview;
-    if(changed) refreshConnectionLayer();
+    if(changed) scheduleConnectionLayerRefresh();
     return next;
 }
 function deleteImage(id, imageIndex){
@@ -6904,6 +10232,24 @@ function deleteImage(id, imageIndex){
     if(node.images.length <= 1) node.title = 'Image';
     if(selectedImage.nodeId === id) selectedImage = {nodeId:id, index:Math.min(selectedImage.index, node.images.length - 1)};
     if(selectedImage.index < 0) selectedImage = {nodeId:'', index:-1};
+    render();
+    scheduleSave();
+}
+async function renameSmartNodeImage(nodeId, imageIndex){
+    const node = nodes.find(n => n.id === nodeId);
+    const index = Math.max(0, Number(imageIndex) || 0);
+    const image = node?.images?.[index];
+    if(!node || !image) return;
+    const current = imageNameLabel(image);
+    const name = await openAssetNameDialog({title:'重命名图片', value:current, placeholder:'图片名称', cancelValue:null});
+    if(name === null) return;
+    const next = String(name || '').trim();
+    if(!next || next === current) return;
+    pushUndo();
+    image.name = next;
+    selectedId = node.id;
+    selectedIds = [];
+    selectedImage = {nodeId:node.id, index};
     render();
     scheduleSave();
 }
@@ -7230,7 +10576,7 @@ function setImageEditMode(mode, userTouched=false){
     if(userTouched) imageEditModeTouched = true;
     const prev = imageEditMode;
     if(mode !== 'brush') removeEditTextInlineEditor(true);
-    imageEditMode = ['preview','crop','outpaint','mask','brush','grid'].includes(mode) ? mode : 'preview';
+    imageEditMode = ['preview','crop','outpaint','mask','brush','resize','grid'].includes(mode) ? mode : 'preview';
     const cropCanvasEl = document.getElementById('cropCanvas');
     const previewStageEl = document.getElementById('previewStage');
     const editStageEl = document.getElementById('imageEditStage');
@@ -7258,17 +10604,21 @@ function setImageEditMode(mode, userTouched=false){
     }
     cropCanvasEl.classList.toggle('mask-mode', imageEditMode === 'mask');
     cropCanvasEl.classList.toggle('brush-mode', imageEditMode === 'brush');
+    cropCanvasEl.classList.toggle('resize-mode', imageEditMode === 'resize');
     cropCanvasEl.classList.toggle('grid-mode', imageEditMode === 'grid');
     cropCanvasEl.classList.toggle('outpaint-mode', imageEditMode === 'outpaint');
     syncGridCustomCursor();
     document.querySelectorAll('[data-image-edit-mode]').forEach(btn => btn.classList.toggle('active', btn.dataset.imageEditMode === imageEditMode));
     document.getElementById('imagePreviewTools').classList.toggle('active', isPreview && !isVideoPreview);
+    document.getElementById('imageCropTools')?.classList.toggle('active', imageEditMode === 'crop');
     document.getElementById('imageMaskTools').classList.toggle('active', imageEditMode === 'mask');
     document.getElementById('imageBrushTools').classList.toggle('active', imageEditMode === 'brush');
+    document.getElementById('imageResizeTools')?.classList.toggle('active', imageEditMode === 'resize');
     document.getElementById('imageGridTools').classList.toggle('active', imageEditMode === 'grid');
     if(imageEditMode === 'grid' && gridOperationMode === 'join' && !canGridJoinCurrentNode()) gridOperationMode = 'split';
     syncGridOperationControls();
     syncGridGapValue();
+    syncImageResizeControls();
     const applyBtn = document.getElementById('imageEditApplyBtn');
     document.getElementById('compareToggleBtn').style.display = isPreview && !isVideoPreview ? 'inline-flex' : 'none';
     document.getElementById('panoramaToggleBtn').style.display = isPreview && !isVideoPreview ? 'inline-flex' : 'none';
@@ -7283,14 +10633,20 @@ function setImageEditMode(mode, userTouched=false){
         ensureImageEditBaseSize(true);
         applyImageEditZoom();
         applyBtn.style.display = '';
-        const icon = imageEditMode === 'crop' ? 'crop' : imageEditMode === 'outpaint' ? 'expand' : imageEditMode === 'mask' ? 'brush' : imageEditMode === 'brush' ? 'paintbrush' : 'grid-3x3';
-        const labelKey = imageEditMode === 'crop' ? 'canvas.applyCrop' : imageEditMode === 'outpaint' ? 'canvas.applyOutpaint' : imageEditMode === 'mask' ? 'canvas.applyMask' : imageEditMode === 'brush' ? 'canvas.applyBrush' : 'canvas.applyGrid';
-        const titleKey = imageEditMode === 'crop' ? 'canvas.cropImage' : imageEditMode === 'outpaint' ? 'canvas.outpaintImage' : imageEditMode === 'mask' ? 'canvas.maskEdit' : imageEditMode === 'brush' ? 'canvas.brushEdit' : 'canvas.modeGrid';
-        const subKey = imageEditMode === 'crop' ? 'canvas.cropHint' : imageEditMode === 'outpaint' ? 'canvas.outpaintHint' : imageEditMode === 'mask' ? 'canvas.maskHint2' : imageEditMode === 'brush' ? 'canvas.brushHint' : 'canvas.gridHint';
-        document.getElementById('imageEditTitle').textContent = tr(titleKey);
-        document.getElementById('imageEditSub').textContent = tr(subKey);
-        const applyLabel = imageEditMode === 'grid' && gridOperationMode === 'join' ? '输出拼接' : tr(labelKey);
-        applyBtn.innerHTML = `<i data-lucide="${icon}" class="w-4 h-4"></i><span>${applyLabel}</span>`;
+        if(imageEditMode === 'resize'){
+            document.getElementById('imageEditTitle').textContent = '缩放图片';
+            document.getElementById('imageEditSub').textContent = '选择缩小倍数，应用会替换当前原图';
+            applyBtn.innerHTML = `<i data-lucide="minimize-2" class="w-4 h-4"></i><span>应用缩放</span>`;
+        } else {
+            const icon = imageEditMode === 'crop' ? 'crop' : imageEditMode === 'outpaint' ? 'expand' : imageEditMode === 'mask' ? 'brush' : imageEditMode === 'brush' ? 'paintbrush' : 'grid-3x3';
+            const labelKey = imageEditMode === 'crop' ? 'canvas.applyCrop' : imageEditMode === 'outpaint' ? 'canvas.applyOutpaint' : imageEditMode === 'mask' ? 'canvas.applyMask' : imageEditMode === 'brush' ? 'canvas.applyBrush' : 'canvas.applyGrid';
+            const titleKey = imageEditMode === 'crop' ? 'canvas.cropImage' : imageEditMode === 'outpaint' ? 'canvas.outpaintImage' : imageEditMode === 'mask' ? 'canvas.maskEdit' : imageEditMode === 'brush' ? 'canvas.brushEdit' : 'canvas.modeGrid';
+            const subKey = imageEditMode === 'crop' ? 'canvas.cropHint' : imageEditMode === 'outpaint' ? 'canvas.outpaintHint' : imageEditMode === 'mask' ? 'canvas.maskHint2' : imageEditMode === 'brush' ? 'canvas.brushHint' : 'canvas.gridHint';
+            document.getElementById('imageEditTitle').textContent = tr(titleKey);
+            document.getElementById('imageEditSub').textContent = tr(subKey);
+            const applyLabel = imageEditMode === 'grid' && gridOperationMode === 'join' ? '输出拼接' : tr(labelKey);
+            applyBtn.innerHTML = `<i data-lucide="${icon}" class="w-4 h-4"></i><span>${applyLabel}</span>`;
+        }
         if(imageEditMode === 'crop'){
             requestAnimationFrame(() => {
                 resetCropBox();
@@ -7305,7 +10661,7 @@ function setImageEditMode(mode, userTouched=false){
     }
     resizeEditDrawCanvas();
     if(imageEditMode === 'grid') refreshGridSplitPreview();
-    else if(imageEditMode === 'crop' || imageEditMode === 'outpaint' || prev === 'grid') clearEditDrawing(true);
+    else if(imageEditMode === 'crop' || imageEditMode === 'resize' || imageEditMode === 'outpaint' || prev === 'grid') clearEditDrawing(true);
     syncEditDrawingHistoryButtons();
     syncBrushToolButtons();
     syncTextToolState(true);
@@ -7791,7 +11147,7 @@ function refreshComparePanel(){
         return;
     }
     const onCurrentLoaded = () => {
-        rememberPreviewImageResolution();
+        if(currentImg.dataset.previewQuick !== '1') rememberPreviewImageResolution();
         syncPreviewFrameSize();
         updatePreviewMetaHint();
     };
@@ -7845,9 +11201,26 @@ function refreshComparePanel(){
         currentImg.src = fallback;
     };
     const previewSrc = displayMediaUrl(editing.image || curUrl);
-    if(currentImg.getAttribute('src') !== previewSrc) {
+    const quickPreviewSrc = smartMediaPreviewUrl(editing.image || curUrl, 1536);
+    const previewToken = `${editing.node?.id || ''}:${editing.index ?? 0}:${Date.now()}`;
+    currentImg.dataset.previewSrcToken = previewToken;
+    const loadFullPreview = () => {
+        if(imageEditMode !== 'preview' || !imageEditModal.classList.contains('open')) return;
+        if(currentImg.dataset.previewSrcToken !== previewToken) return;
+        currentImg.dataset.previewQuick = '';
+        if(currentImg.getAttribute('src') !== previewSrc) currentImg.src = previewSrc;
+    };
+    if(quickPreviewSrc && quickPreviewSrc !== previewSrc){
         currentImg.dataset.proxyFallbackTried = '';
+        currentImg.dataset.previewQuick = '1';
+        if(currentImg.getAttribute('src') !== quickPreviewSrc) currentImg.src = quickPreviewSrc;
+        requestAnimationFrame(() => setTimeout(loadFullPreview, 120));
+    } else if(currentImg.getAttribute('src') !== previewSrc) {
+        currentImg.dataset.proxyFallbackTried = '';
+        currentImg.dataset.previewQuick = '';
         currentImg.src = previewSrc;
+    } else {
+        currentImg.dataset.previewQuick = '';
     }
     if(currentImg.complete && currentImg.naturalWidth) requestAnimationFrame(onCurrentLoaded);
     const sources = previewCompareSources();
@@ -8318,10 +11691,32 @@ function gridSplitSettings(){
     return {rows:hLines + 1, cols:vLines + 1, gap:syncGridGapValue()};
 }
 function currentGridJoinItems(){
+    // 分组拼接：聚合组内所有图片成员的图片，按阅读顺序给出连续索引（source 指向真实图片对象以写回自然尺寸）。
+    if(gridJoinGroupId){
+        const group = nodes.find(n => n.id === gridJoinGroupId && isSmartGroupNode(n));
+        if(group){
+            return smartGroupImageRefs(group)
+                .filter(r => mediaKindForItem(r.item) === 'image' && r.item?.url)
+                .map((r, index) => ({item:r.item, source:r.source, index}));
+        }
+    }
     const node = currentEditImage().node;
     return (node?.images || [])
         .map((item, index) => ({item:imageForDisplay(item), source:item, index}))
         .filter(entry => mediaKindForItem(entry.item) === 'image' && entry.item?.url);
+}
+// 从分组小菜单打开“宫格拼接”：锚定在分组第一张图片（保证编辑器有真实底图，不出现破图/尺寸异常），
+// 但把拼接数据源切换到整个分组（gridJoinGroupId）。
+function openGroupGridJoin(group){
+    if(!isSmartGroupNode(group)) return;
+    const refs = smartGroupImageRefs(group).filter(r => mediaKindForItem(r.item) === 'image');
+    if(refs.length <= 1){ toast('分组至少需要 2 张图片才能宫格拼接'); return; }
+    const first = refs[0];
+    openImageEditor(first.nodeId, first.index);
+    if(!imageEditModal.classList.contains('open')) return;
+    gridJoinGroupId = group.id;
+    setImageEditMode('grid', true);
+    setGridOperationMode('join');
 }
 function canGridJoinCurrentNode(){
     return currentGridJoinItems().length > 1;
@@ -8544,6 +11939,55 @@ function syncGridCustomUndoBtn(){
     btn.disabled = gridCustomHistory.length === 0;
     btn.style.opacity = gridCustomHistory.length === 0 ? '0.4' : '1';
 }
+function clampImageResizeScale(value){
+    const num = Number(value);
+    if(!Number.isFinite(num)) return 0.5;
+    return Math.max(0.05, Math.min(1, Math.round(num * 100) / 100));
+}
+function imageResizeDimensions(){
+    const img = document.getElementById('cropImage');
+    const sourceW = Math.max(1, Math.round(Number(img?.naturalWidth || 0)));
+    const sourceH = Math.max(1, Math.round(Number(img?.naturalHeight || 0)));
+    const scale = clampImageResizeScale(imageResizeScale);
+    return {
+        sourceW,
+        sourceH,
+        scale,
+        targetW:Math.max(1, Math.round(sourceW * scale)),
+        targetH:Math.max(1, Math.round(sourceH * scale))
+    };
+}
+function syncImageResizeControls(){
+    imageResizeScale = clampImageResizeScale(imageResizeScale);
+    const range = document.getElementById('imageResizeScaleRange');
+    const input = document.getElementById('imageResizeScaleInput');
+    const label = document.getElementById('imageResizeResolution');
+    const overlay = document.getElementById('resizeResolutionOverlay');
+    const dims = imageResizeDimensions();
+    const text = `${dims.targetW}×${dims.targetH}`;
+    if(range && Number(range.value) !== dims.scale) range.value = String(dims.scale);
+    if(input && Number(input.value) !== dims.scale) input.value = String(dims.scale);
+    if(label) label.textContent = text;
+    if(overlay) overlay.textContent = text;
+}
+function setImageResizeScale(value){
+    imageResizeScale = clampImageResizeScale(value);
+    syncImageResizeControls();
+}
+async function resizedImageBlobFromEditor(){
+    const img = document.getElementById('cropImage');
+    if(!img?.naturalWidth || !img?.naturalHeight) return null;
+    const dims = imageResizeDimensions();
+    const canvasEl = document.createElement('canvas');
+    canvasEl.width = dims.targetW;
+    canvasEl.height = dims.targetH;
+    const ctx = canvasEl.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight, 0, 0, dims.targetW, dims.targetH);
+    const blob = await new Promise(resolve => canvasEl.toBlob(resolve, 'image/png'));
+    return blob ? {blob, ...dims} : null;
+}
 function applyImageEditZoom(scaleOverride=null){
     ensureImageEditBaseSize();
     if(!imageEditBaseW) return;
@@ -8560,6 +12004,7 @@ function applyImageEditZoom(scaleOverride=null){
         clampCrop(); renderCropBox();
     }
     if(imageEditMode === 'grid') refreshGridSplitPreview();
+    syncImageResizeControls();
     syncImageEditOverflow(); updateZoomLabel();
 }
 function ensureImageEditBaseSize(force=false){
@@ -8808,16 +12253,69 @@ function resetOutpaintBox(){
     clampOutpaint();
     renderCropBox();
 }
+function cropRatioFromPreset(preset){
+    if(!preset || preset === 'free') return null;
+    if(preset === 'source'){
+        const {w, h} = cropBounds();
+        return w > 0 && h > 0 ? w / h : null;
+    }
+    const parts = String(preset).split(':').map(v => Math.max(0, Number(v)));
+    return parts.length === 2 && parts[0] > 0 && parts[1] > 0 ? parts[0] / parts[1] : null;
+}
+function syncCropRatioButtons(){
+    document.querySelectorAll('[data-crop-ratio]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.cropRatio === cropAspectPreset);
+    });
+}
+function fitCropRectToAspect(ratio, sourceRect=null){
+    const {w:boundsW, h:boundsH} = cropBounds();
+    const rect = sourceRect || cropState || {x:0, y:0, w:boundsW, h:boundsH};
+    const minSize = 24;
+    let nextW = Math.max(minSize, Number(rect.w || boundsW));
+    let nextH = Math.max(minSize, Number(rect.h || boundsH));
+    if(ratio){
+        if(nextW / nextH > ratio) nextW = nextH * ratio;
+        else nextH = nextW / ratio;
+        if(nextW > boundsW){ nextW = boundsW; nextH = nextW / ratio; }
+        if(nextH > boundsH){ nextH = boundsH; nextW = nextH * ratio; }
+    } else {
+        nextW = Math.min(nextW, boundsW);
+        nextH = Math.min(nextH, boundsH);
+    }
+    const cx = Number(rect.x || 0) + Number(rect.w || nextW) / 2;
+    const cy = Number(rect.y || 0) + Number(rect.h || nextH) / 2;
+    cropState.w = Math.round(nextW);
+    cropState.h = Math.round(nextH);
+    cropState.x = Math.round(cx - cropState.w / 2);
+    cropState.y = Math.round(cy - cropState.h / 2);
+    clampCrop();
+}
+function setCropAspectPreset(preset='free'){
+    cropAspectPreset = preset || 'free';
+    cropAspectRatio = cropRatioFromPreset(cropAspectPreset);
+    syncCropRatioButtons();
+    if(cropState && imageEditMode === 'crop' && cropAspectRatio){
+        fitCropRectToAspect(cropAspectRatio);
+        renderCropBox();
+    }
+}
 function resetCropBox(){
     if(!cropState) return;
     if(imageEditMode === 'outpaint') return resetOutpaintBox();
     const {w, h} = cropBounds();
-    cropState.x = Math.round(w * 0.08); cropState.y = Math.round(h * 0.08); cropState.w = Math.round(w * 0.84); cropState.h = Math.round(h * 0.84);
+    const rect = {x:Math.round(w * 0.08), y:Math.round(h * 0.08), w:Math.round(w * 0.84), h:Math.round(h * 0.84)};
+    cropState.x = rect.x; cropState.y = rect.y; cropState.w = rect.w; cropState.h = rect.h;
+    if(cropAspectRatio) fitCropRectToAspect(cropAspectRatio, rect);
     renderCropBox();
 }
 function updatePreviewNavButtons(){
-    const node = nodes.find(n => n.id === previewNavState.nodeId);
-    const count = Math.max(0, (node?.images || []).filter(img => img?.url).length);
+    let count;
+    if(previewNavState.groupId && Array.isArray(previewNavState.seq)){
+        count = previewNavState.seq.length;
+    } else {
+        const node = nodes.find(n => n.id === previewNavState.nodeId);
+        count = Math.max(0, (node?.images || []).filter(img => img?.url).length);
+    }
     previewNavState.count = count;
     const show = imageEditModal.classList.contains('open') && imageEditMode === 'preview' && count > 1;
     document.getElementById('previewPrevBtn')?.classList.toggle('visible', show);
@@ -8825,6 +12323,22 @@ function updatePreviewNavButtons(){
 }
 function navigatePreviewImage(delta){
     if(!imageEditModal.classList.contains('open') || imageEditMode !== 'preview') return;
+    // 分组预览：跨成员节点按整组序列左右切换（openImageEditor 会重置 previewNavState，故切换后重新挂回分组上下文）。
+    if(previewNavState.groupId && Array.isArray(previewNavState.seq) && previewNavState.seq.length > 1){
+        const groupId = previewNavState.groupId;
+        const seq = previewNavState.seq;
+        const pos = (Number(previewNavState.seqPos || 0) + Number(delta || 0) + seq.length) % seq.length;
+        const ref = seq[pos];
+        openImageEditor(ref.nodeId, ref.index);
+        if(imageEditModal.classList.contains('open')){
+            previewNavState.groupId = groupId;
+            previewNavState.seq = seq;
+            previewNavState.seqPos = pos;
+            // openImageEditor 重置了 previewNavState，需在恢复分组上下文后重算导航/下载全部按钮。
+            setImageEditMode('preview');
+        }
+        return;
+    }
     const node = nodes.find(n => n.id === previewNavState.nodeId);
     const images = (node?.images || []).filter(img => img?.url);
     if(!node || images.length <= 1) return;
@@ -8834,6 +12348,31 @@ function navigatePreviewImage(delta){
 }
 function openImagePreview(nodeId, imageIndex=0){
     openImageEditor(nodeId, imageIndex);
+    setImageEditMode('preview');
+}
+// 双击组内图片时按整组预览；非分组成员退回单节点预览。
+function openImagePreviewSmart(nodeId, imageIndex=0){
+    const group = smartGroupContainingNode(nodeId);
+    if(group){
+        openGroupImagePreview(group, nodeId, imageIndex);
+        return;
+    }
+    openImagePreview(nodeId, imageIndex);
+}
+// 打开整组图片预览：以被双击图片为起点，左右切换遍历分组内所有图片。
+function openGroupImagePreview(group, startNodeId, startIndex=0){
+    if(!isSmartGroupNode(group)){ openImagePreview(startNodeId, startIndex); return; }
+    const refs = smartGroupImageRefs(group);
+    if(refs.length <= 1){ openImagePreview(startNodeId, startIndex); return; }
+    const seq = refs.map(r => ({nodeId:r.nodeId, index:r.index}));
+    let pos = seq.findIndex(s => s.nodeId === startNodeId && Number(s.index) === Number(startIndex));
+    if(pos < 0) pos = 0;
+    openImagePreview(seq[pos].nodeId, seq[pos].index);
+    if(!imageEditModal.classList.contains('open')) return;
+    previewNavState.groupId = group.id;
+    previewNavState.seq = seq;
+    previewNavState.seqPos = pos;
+    // 恢复分组上下文后重算导航/下载全部按钮（openImageEditor 已把 previewNavState 重置成单节点态）。
     setImageEditMode('preview');
 }
 function openImageEditor(nodeId, imageIndex=0){
@@ -8850,8 +12389,9 @@ function openImageEditor(nodeId, imageIndex=0){
     previewNavState = {nodeId, index:imageIndex, count:(node.images || []).filter(img => img?.url).length};
     cropState = {nodeId, imageIndex, x:0, y:0, w:0, h:0};
     gridCustomMode = false; gridCustomLines = []; gridCustomHistory = []; gridCustomDrag = null; gridCustomOrientation = 'h';
-    gridOperationMode = 'split'; gridJoinLayout = null; gridJoinDrag = null; gridJoinImageCache = new Map(); gridJoinUserMoved = false;
-    imageEditZoom = 1.0; imageEditBaseW = 0; imageEditBaseH = 0; imageEditModeTouched = false;
+    gridOperationMode = 'split'; gridJoinLayout = null; gridJoinDrag = null; gridJoinImageCache = new Map(); gridJoinUserMoved = false; gridJoinGroupId = '';
+    imageEditZoom = 1.0; imageEditBaseW = 0; imageEditBaseH = 0; imageResizeScale = 0.5; imageEditModeTouched = false;
+    cropAspectPreset = 'free'; cropAspectRatio = null; syncCropRatioButtons();
     editTextItems = []; editTextSelectedId = ''; editTextDrag = null; editTextDirty = false;
     const toggle = document.getElementById('gridCustomToggle');
     if(toggle){ toggle.classList.add('secondary'); toggle.classList.remove('primary'); }
@@ -8879,40 +12419,66 @@ function openImageEditor(nodeId, imageIndex=0){
         refreshIcons();
         return;
     }
+    // 原图加载失败时的兜底链：依次尝试 download-output 代理、缩略图同款的 media-preview 代理（PIL 渲染，
+    // 对截断/半下载的文件比浏览器宽容，所以缩略图能显示而原图破损时它仍能出图）。兜底时去掉 crossOrigin——
+    // 预览不需要导出画布，带 crossOrigin 反而会因跨域/CORS 直接加载失败。
+    const primaryEditorSrc = displayMediaUrl(image);
+    const editorFallbackUrls = [proxiedMediaUrl(image), smartMediaPreviewUrl(image, 2048)]
+        .filter(Boolean)
+        .filter((u, i, arr) => u !== primaryEditorSrc && arr.indexOf(u) === i);
+    let editorFallbackIndex = 0;
+    const editorSrcToken = `${nodeId}:${imageIndex}:${Date.now()}`;
+    img.dataset.editorSrcToken = editorSrcToken;
+    img.dataset.editorQuick = '';
     img.onload = () => {
         const targetImage = node.images?.[imageIndex];
-        if(targetImage && img.naturalWidth && img.naturalHeight && (!targetImage.natural_w || !targetImage.natural_h)){
+        // 兜底用的是代理/缩放图，naturalWidth 不是原图真实尺寸，别污染节点的 natural_w/h。
+        const loadedPrimary = img.dataset.editorQuick !== '1' && img.getAttribute('src') === primaryEditorSrc;
+        if(loadedPrimary && editorFallbackIndex === 0 && targetImage && img.naturalWidth && img.naturalHeight && (!targetImage.natural_w || !targetImage.natural_h)){
             targetImage.natural_w = img.naturalWidth;
             targetImage.natural_h = img.naturalHeight;
             scheduleSave();
         }
         imageEditBaseW = img.clientWidth; imageEditBaseH = img.clientHeight;
-        updateZoomLabel(); resizeEditDrawCanvas(); resetEditDrawingHistory(); clearEditDrawing(true); resetCropBox();
+        updateZoomLabel(); syncImageResizeControls(); resizeEditDrawCanvas(); resetEditDrawingHistory(); clearEditDrawing(true); resetCropBox();
         if(!imageEditModeTouched) setImageEditMode('preview');
         else refreshComparePanel();
         if(!panoramaState.enabled) updatePreviewMetaHint();
         syncImageEditOverflow(); refreshIcons();
     };
     img.onerror = () => {
-        if(img.dataset.proxyFallbackTried === '1') return;
-        const fallback = proxiedMediaUrl(image);
-        if(!fallback || fallback === img.getAttribute('src')) return;
-        img.dataset.proxyFallbackTried = '1';
-        img.src = fallback;
+        if(editorFallbackIndex >= editorFallbackUrls.length) return;
+        img.src = editorFallbackUrls[editorFallbackIndex++];
     };
-    img.dataset.proxyFallbackTried = '';
-    img.crossOrigin = 'anonymous';
-    img.src = displayMediaUrl(image);
+    // 不设 crossOrigin：displayMediaUrl 已把所有地址收敛为同源（http 走本地代理），同源图片不会污染画布，
+    // 裁剪/涂抹等导出操作照常可用。而带 crossOrigin 会让浏览器对“缩略图已无 CORS 缓存的同源图”重新发起
+    // CORS 请求并失败——表现就是预览先闪一下（命中缓存）随即变成破损图。
+    img.removeAttribute('crossorigin');
+    const quickEditorSrc = smartMediaPreviewUrl(image, 2048);
+    const loadFullEditorImage = () => {
+        if(!cropState || cropState.nodeId !== nodeId || cropState.imageIndex !== imageIndex) return;
+        if(!imageEditModal.classList.contains('open') || img.dataset.editorSrcToken !== editorSrcToken) return;
+        img.dataset.editorQuick = '';
+        if(img.getAttribute('src') !== primaryEditorSrc) img.src = primaryEditorSrc;
+    };
+    if(quickEditorSrc && quickEditorSrc !== primaryEditorSrc){
+        img.dataset.editorQuick = '1';
+        img.src = quickEditorSrc;
+        requestAnimationFrame(() => setTimeout(loadFullEditorImage, 120));
+    } else {
+        img.src = primaryEditorSrc;
+    }
     setImageEditMode('preview');
     updatePreviewNavButtons();
     refreshIcons();
 }
 function closeImageEditor(){
+    cleanupSmartLogPreviewNode();
     imageEditModal.classList.remove('open');
     document.querySelector('.image-edit-panel')?.classList.remove('video-preview-mode');
     const img = document.getElementById('cropImage');
     const previewVideo = document.getElementById('previewCurrentVideo');
-    img.onload = null; img.onerror = null; img.removeAttribute('src'); delete img.dataset.proxyFallbackTried; img.style.width = ''; img.style.height = ''; img.style.maxWidth = ''; img.style.maxHeight = '';
+    img.onload = null; img.onerror = null; img.removeAttribute('src'); delete img.dataset.proxyFallbackTried; delete img.dataset.editorSrcToken; delete img.dataset.editorQuick; img.style.width = ''; img.style.height = ''; img.style.maxWidth = ''; img.style.maxHeight = '';
     img.style.position = ''; img.style.left = ''; img.style.top = '';
     if(previewVideo){
         previewVideo.pause?.();
@@ -8923,14 +12489,15 @@ function closeImageEditor(){
         previewVideo.style.display = 'none';
     }
     clearEditDrawing(true);
-    cropState = null; cropDrag = null; editDrawState = null; resetEditDrawingHistory(); gridCustomDrag = null; gridJoinDrag = null; gridJoinLayout = null; gridJoinImageCache = new Map(); gridJoinUserMoved = false; gridOperationMode = 'split';
+    cropState = null; cropDrag = null; editDrawState = null; resetEditDrawingHistory(); gridCustomDrag = null; gridJoinDrag = null; gridJoinLayout = null; gridJoinImageCache = new Map(); gridJoinUserMoved = false; gridOperationMode = 'split'; gridJoinGroupId = '';
     previewNavState = {nodeId:'', index:0, count:0};
-    imageEditZoom = 1.0; imageEditBaseW = 0; imageEditBaseH = 0; imageEditModeTouched = false;
+    imageEditZoom = 1.0; imageEditBaseW = 0; imageEditBaseH = 0; imageResizeScale = 0.5; imageEditModeTouched = false;
+    cropAspectPreset = 'free'; cropAspectRatio = null; syncCropRatioButtons();
     disposePanoramaPreview();
     previewPanDrag = null; previewCompareDrag = false; imageEditPanDrag = null; resetPreviewTransform();
     document.getElementById('imageEditStage')?.classList.remove('overflow-x', 'overflow-y', 'preview-mode');
     const cropCanvasEl = document.getElementById('cropCanvas');
-    cropCanvasEl?.classList.remove('grid-custom-h', 'grid-custom-v', 'outpaint-mode', 'outpaint-warning', 'dragging-image', 'text-mode');
+    cropCanvasEl?.classList.remove('grid-custom-h', 'grid-custom-v', 'outpaint-mode', 'outpaint-warning', 'dragging-image', 'text-mode', 'resize-mode');
     cropCanvasEl?.classList.remove('grid-join-mode');
     document.getElementById('cropImage')?.classList.remove('grid-join-hidden');
     const joinCanvas = document.getElementById('gridJoinCanvas');
@@ -8971,6 +12538,84 @@ function resizeOutpaintFromDrag(dx, dy){
     cropState.y = start.y + Math.round((nextH - start.h) / 2);
     clampOutpaint();
 }
+function clampAspectCropToBounds(anchorX, anchorY, movingX, movingY, ratio, handle){
+    const {w:boundsW, h:boundsH} = cropBounds();
+    const minSize = 24;
+    let width = Math.max(minSize, Math.abs(movingX - anchorX));
+    let height = Math.max(minSize, Math.abs(movingY - anchorY));
+    if(width / height > ratio) width = height * ratio;
+    else height = width / ratio;
+    const dirX = handle.includes('w') ? -1 : 1;
+    const dirY = handle.includes('n') ? -1 : 1;
+    width = Math.min(width, dirX < 0 ? anchorX : boundsW - anchorX);
+    height = Math.min(height, dirY < 0 ? anchorY : boundsH - anchorY);
+    if(width / height > ratio) width = height * ratio;
+    else height = width / ratio;
+    return {
+        x:dirX < 0 ? anchorX - width : anchorX,
+        y:dirY < 0 ? anchorY - height : anchorY,
+        w:width,
+        h:height
+    };
+}
+function resizeCropFromDrag(dx, dy){
+    const start = cropDrag?.start;
+    if(!start) return;
+    const handle = String(cropDrag.mode || 'resize').replace(/^crop-/, '') || 'se';
+    if(!cropAspectRatio){
+        let left = start.x;
+        let top = start.y;
+        let right = start.x + start.w;
+        let bottom = start.y + start.h;
+        if(handle.includes('w')) left += dx;
+        if(handle.includes('e') || handle === 'resize') right += dx;
+        if(handle.includes('n')) top += dy;
+        if(handle.includes('s') || handle === 'resize') bottom += dy;
+        cropState.x = Math.min(left, right - 24);
+        cropState.y = Math.min(top, bottom - 24);
+        cropState.w = Math.max(24, right - cropState.x);
+        cropState.h = Math.max(24, bottom - cropState.y);
+        return;
+    }
+    const normalized = handle === 'resize' ? 'se' : handle;
+    const centerX = start.x + start.w / 2;
+    const centerY = start.y + start.h / 2;
+    if(normalized === 'e' || normalized === 'w'){
+        const {w:boundsW, h:boundsH} = cropBounds();
+        let width = Math.max(24, normalized === 'e' ? start.w + dx : start.w - dx);
+        const maxW = normalized === 'e' ? boundsW - start.x : start.x + start.w;
+        const maxH = Math.max(24, 2 * Math.min(centerY, boundsH - centerY));
+        width = Math.min(width, maxW, maxH * cropAspectRatio);
+        const height = width / cropAspectRatio;
+        cropState.x = Math.round(normalized === 'e' ? start.x : start.x + start.w - width);
+        cropState.y = Math.round(centerY - height / 2);
+        cropState.w = Math.round(width);
+        cropState.h = Math.round(height);
+        return;
+    }
+    if(normalized === 'n' || normalized === 's'){
+        const {w:boundsW, h:boundsH} = cropBounds();
+        let height = Math.max(24, normalized === 's' ? start.h + dy : start.h - dy);
+        const maxH = normalized === 's' ? boundsH - start.y : start.y + start.h;
+        const maxW = Math.max(24, 2 * Math.min(centerX, boundsW - centerX));
+        height = Math.min(height, maxH, maxW / cropAspectRatio);
+        const width = height * cropAspectRatio;
+        cropState.x = Math.round(centerX - width / 2);
+        cropState.y = Math.round(normalized === 's' ? start.y : start.y + start.h - height);
+        cropState.w = Math.round(width);
+        cropState.h = Math.round(height);
+        return;
+    }
+    const anchorX = normalized.includes('w') ? start.x + start.w : start.x;
+    const anchorY = normalized.includes('n') ? start.y + start.h : start.y;
+    const movingX = normalized.includes('w') ? start.x + dx : start.x + start.w + dx;
+    const movingY = normalized.includes('n') ? start.y + dy : start.y + start.h + dy;
+    const next = clampAspectCropToBounds(anchorX, anchorY, movingX, movingY, cropAspectRatio, normalized);
+    cropState.x = Math.round(next.x);
+    cropState.y = Math.round(next.y);
+    cropState.w = Math.round(next.w);
+    cropState.h = Math.round(next.h);
+}
 async function uploadCroppedBlob(blob, name){
     const form = new FormData();
     form.append('files', blob, name);
@@ -8983,10 +12628,10 @@ async function uploadImageBlobs(blobs){
     const data = await fetch('/api/ai/upload', {method:'POST', body:form}).then(r => r.json());
     return data.files || [];
 }
-function replaceEditedImage(file){
+function replaceEditedImage(file, extra={}){
     const {node, index} = currentEditImage();
     if(!node || !file) return false;
-    node.images[index] = {...(node.images[index] || {}), url:file.url, name:file.name, kind:file.kind || mediaKindForItem(file), natural_w:0, natural_h:0};
+    node.images[index] = {...(node.images[index] || {}), url:file.url, name:file.name, kind:file.kind || mediaKindForItem(file), natural_w:0, natural_h:0, ...extra};
     if((node.images || []).length === 1){ delete node.w; delete node.h; }
     selectedId = node.id; selectedImage = {nodeId:node.id, index};
     return true;
@@ -9209,11 +12854,35 @@ async function applyImageGridJoin(){
         toast('已输出拼接图片');
     }
 }
+async function applyImageResize(){
+    if(!cropState) return;
+    const {node, image} = currentEditImage();
+    if(!node || !image) return;
+    let resized = null;
+    try {
+        resized = await resizedImageBlobFromEditor();
+    } catch(err) {
+        toast('缩放失败：当前图片无法写入画布，请换成本地图片或重新上传后再试');
+        return;
+    }
+    if(!resized?.blob) return;
+    const base = safeExportFileName((downloadNameForMediaItem(image, 'image') || image.name || 'image').replace(/\.[^.]+$/, ''), 'image');
+    const suffix = `${Math.round(resized.scale * 100)}pct`;
+    const file = await uploadCroppedBlob(resized.blob, `${base}_resize_${suffix}.png`);
+    if(!file) return;
+    if(!replaceEditedImage(file, {kind:'image', role:image.role || '', natural_w:resized.targetW, natural_h:resized.targetH})){
+        return;
+    }
+    closeImageEditor();
+    render();
+    scheduleSave();
+}
 function applyImageEdit(){
     if(imageEditMode === 'preview') return;
     if(imageEditMode === 'outpaint') return applyImageOutpaint();
     if(imageEditMode === 'mask') return applyImageMask();
     if(imageEditMode === 'brush') return applyImageBrush();
+    if(imageEditMode === 'resize') return applyImageResize();
     if(imageEditMode === 'grid') return applyImageGridSplit();
     return applyImageCrop();
 }
@@ -9235,7 +12904,7 @@ function savePromptDraftForCurrent(){
     subject.runSettings = cloneSmartSettings(settings);
 }
 function setPromptDraftForNode(node, text){
-    if(!isSmartImageNode(node)) return;
+    if(!isSmartRunnableNode(node)) return;
     const value = String(text || '');
     node.promptDraftHtml = escapeHtml(value);
     node.promptDraftText = value;
@@ -9268,7 +12937,26 @@ function positionComposerForNode(node){
     composer.style.left = `${rect.x + rect.width / 2 - cardW / 2}px`;
     composer.style.top = `${rect.y + rect.height + gap}px`;
 }
+let composerUpdateTimer = 0;
+let composerUpdateSeq = 0;
+function scheduleComposerUpdate(delay=120){
+    if(composerUpdateTimer){
+        clearTimeout(composerUpdateTimer);
+        composerUpdateTimer = 0;
+    }
+    const seq = ++composerUpdateSeq;
+    composerUpdateTimer = setTimeout(() => {
+        composerUpdateTimer = 0;
+        if(seq !== composerUpdateSeq) return;
+        updateComposer();
+    }, Math.max(0, Number(delay) || 0));
+}
 function updateComposer(){
+    if(composerUpdateTimer){
+        clearTimeout(composerUpdateTimer);
+        composerUpdateTimer = 0;
+    }
+    composerUpdateSeq++;
     const node = selectedNode();
     syncRunButtonState(node);
     if(smartCascadeSilentSelection && !activeComposerSubject){
@@ -9278,8 +12966,17 @@ function updateComposer(){
         lastComposerNodeId = '';
         return;
     }
+    if(node?.type === 'smart-minimax'){
+        savePromptDraftForCurrent();
+        composer.classList.remove('open');
+        if(cascadeRunBtn) cascadeRunBtn.style.display = 'none';
+        activeComposerSubject = null;
+        lastComposerNodeId = '';
+        setPromptInputLocked(false);
+        return;
+    }
     composer.classList.toggle('open', !!node);
-    if(!isSmartImageNode(node)){
+    if(!isSmartRunnableNode(node)){
         if(cascadeRunBtn) cascadeRunBtn.style.display = 'none';
         savePromptDraftForCurrent();
         composer.classList.remove('open');
@@ -9309,11 +13006,12 @@ function updateComposer(){
     renderInputThumbsRow(node);
     renderInputPromptPreview(node);
     syncCascadeRunButton(node);
-    updateProviderModels();
+    scheduleDynamicParamsRefresh(140);
 }
 function renderInputPromptPreview(node){
     if(!inputPromptPreview) return;
-    const text = node ? inputPromptTextFor(node).trim() : '';
+    const groupText = isSmartGroupNode(node) ? textForNode(node).trim() : '';
+    const text = node ? [groupText, inputPromptTextFor(node).trim()].filter(Boolean).join('\n\n') : '';
     inputPromptPreview.classList.toggle('has-text', Boolean(text));
     inputPromptPreview.innerHTML = text
         ? `<div class="input-prompt-preview-label">${escapeHtml(tr('smart.inputUpstream'))}</div><div class="input-prompt-preview-text">${escapeHtml(text)}</div>`
@@ -9324,8 +13022,28 @@ function renderInputThumbsRow(node){
     syncJimengModelPillForRefs();
     syncJimengVideoModelPillForRefs();
     const dedup = node ? visibleReferenceImagesFor(node) : [];
-    inputThumbsRow.classList.toggle('has-items', dedup.length > 0);
-    if(!dedup.length){ inputThumbsRow.innerHTML = ''; return; }
+    const manualRefKeys = new Set(manualReferenceImagesFor(node).map(img => inputRefKey(img)));
+    const addActive = mentionInsertMode === 'manual-ref';
+    // 仅当参考图集合/状态真正变化时才重建缩略图 DOM。否则每敲一个字都重建并重新解码所有图片，
+    // 参考图多时会让输入框打字明显卡顿。
+    const thumbsSignature = JSON.stringify({
+        node: node?.id || '',
+        items: dedup.map(img => `${inputRefKey(img)}@${img.url || ''}`),
+        manual: [...manualRefKeys],
+        add: addActive,
+        mode: node ? smartImageMode(node) : ''
+    });
+    if(inputThumbsRow.dataset.thumbsSig === thumbsSignature) return;
+    inputThumbsRow.dataset.thumbsSig = thumbsSignature;
+    inputThumbsRow.classList.toggle('has-items', Boolean(node));
+    if(!node){ inputThumbsRow.innerHTML = ''; return; }
+    const addButton = `<button class="input-thumb-add ${addActive ? 'active' : ''}" type="button" data-input-add-reference title="${escapeHtml(addActive ? '收起参考图' : '添加参考图')}" aria-label="${escapeHtml(addActive ? '收起参考图' : '添加参考图')}"><i data-lucide="image-plus"></i></button>`;
+    if(!dedup.length){
+        inputThumbsRow.innerHTML = `<div class="input-thumb-list empty"></div><div class="input-thumb-actions">${addButton}</div>`;
+        bindInputThumbReferenceActions();
+        refreshIcons();
+        return;
+    }
     const mediaCounters = {image:0, video:0, audio:0, text:0, file:0};
     const thumbsHtml = dedup.map((img, i) => {
         const isVid = isVideoMediaItem(img);
@@ -9342,30 +13060,55 @@ function renderInputThumbsRow(node){
         const count = (mediaCounters[kind] = (mediaCounters[kind] || 0) + 1);
         const label = kind === 'audio' ? `音频${count}` : kind === 'video' ? `视频${count}` : `图${count}`;
         const sourceUrl = img.originalLocalUrl || img.url || '';
-        return `<div class="input-thumb ${isSelf ? 'input-self' : ''}" draggable="false" data-thumb-index="${i}" data-node-id="${escapeHtml(img.nodeId || '')}" data-image-index="${img.imageIndex ?? ''}" data-url="${escapeHtml(img.url || '')}" data-source-url="${escapeHtml(sourceUrl)}" title="${escapeHtml(`${img.name || tr('smart.inputNum').replace('{n}', String(i + 1))} · ${title}`)}">${inner}<span class="input-thumb-label">${escapeHtml(label)}</span></div>`;
+        const key = inputRefKey(img);
+        const removable = manualRefKeys.has(key);
+        const removeBtn = removable ? `<button class="input-thumb-remove" type="button" data-input-remove-reference="${escapeHtml(inputRefKey(img))}" title="删除参考图" aria-label="删除参考图">×</button>` : '';
+        return `<div class="input-thumb ${isSelf ? 'input-self' : ''} ${removable ? 'input-manual-ref' : ''}" draggable="false" data-thumb-index="${i}" data-node-id="${escapeHtml(img.nodeId || '')}" data-image-index="${img.imageIndex ?? ''}" data-url="${escapeHtml(img.url || '')}" data-source-url="${escapeHtml(sourceUrl)}" title="${escapeHtml(`${img.name || tr('smart.inputNum').replace('{n}', String(i + 1))} · ${title}`)}">${inner}<span class="input-thumb-label">${escapeHtml(label)}</span>${removeBtn}</div>`;
     }).join('');
-    inputThumbsRow.innerHTML = `<div class="input-thumb-list">${thumbsHtml}${dedup.length > 1 ? `<span class="input-thumb-count">${escapeHtml(tr('smart.inputCount').replace('{n}', String(dedup.length)))}</span>` : ''}</div>`;
+    inputThumbsRow.innerHTML = `<div class="input-thumb-list">${thumbsHtml}${dedup.length > 1 ? `<span class="input-thumb-count">${escapeHtml(tr('smart.inputCount').replace('{n}', String(dedup.length)))}</span>` : ''}</div><div class="input-thumb-actions">${addButton}</div>`;
     bindSmartPreviewImageFallbacks(inputThumbsRow);
-    bindInputThumbsDrag(node, dedup);
+    bindInputThumbsDrag(node, dedup, manualRefKeys);
+    bindInputThumbReferenceActions();
+    refreshIcons();
 }
-function bindInputThumbsDrag(node, items){
+function bindInputThumbReferenceActions(){
+    inputThumbsRow?.querySelectorAll('[data-input-add-reference]').forEach(btn => {
+        btn.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            toggleAssetMentionPickerFromThumbs();
+        });
+    });
+    inputThumbsRow?.querySelectorAll('[data-input-remove-reference]').forEach(btn => {
+        btn.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            removeManualReferenceFromSelectedNode(btn.dataset.inputRemoveReference || '');
+        });
+    });
+}
+function bindInputThumbsDrag(node, items, manualRefKeys=new Set()){
     if(!inputThumbsRow) return;
     let thumbDragIndex = -1;
     inputThumbsRow.querySelectorAll('.input-thumb').forEach(el => {
         const index = Number(el.dataset.thumbIndex || -1);
-        const canReorder = items.length > 1 && Boolean(items[index]?.nodeId);
-        el.draggable = canReorder;
+        const item = items[index];
+        const key = inputRefKey(item);
+        const canReorderManual = items.length > 1 && manualRefKeys.has(key);
+        const canReorderSource = items.length > 1 && Boolean(item?.nodeId);
+        el.draggable = canReorderManual || canReorderSource;
         el.addEventListener('click', e => {
             e.preventDefault();
             e.stopPropagation();
         });
-        if(!canReorder) return;
+        if(!el.draggable) return;
         el.addEventListener('dragstart', e => {
             e.stopPropagation();
             thumbDragIndex = index;
             el.classList.add('dragging');
             e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('application/x-smart-input-thumb', String(index));
+            if(canReorderManual) e.dataTransfer.setData('application/x-smart-manual-ref', key);
+            else e.dataTransfer.setData('application/x-smart-input-thumb', String(index));
         });
         el.addEventListener('dragend', e => {
             e.stopPropagation();
@@ -9374,6 +13117,18 @@ function bindInputThumbsDrag(node, items){
             el.classList.remove('dragging');
         });
         el.addEventListener('dragover', e => {
+            const manualFromKey = e.dataTransfer.getData('application/x-smart-manual-ref');
+            if(manualFromKey){
+                if(!manualRefKeys.has(key) || manualFromKey === key) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+                clearInputThumbDropMarkers();
+                const placement = inputThumbDropPlacement(el, e);
+                el.dataset.dropPlacement = placement;
+                el.classList.add(placement === 'before' ? 'drop-before' : 'drop-after');
+                return;
+            }
             const rawFrom = e.dataTransfer.getData('application/x-smart-input-thumb');
             const from = rawFrom === '' ? thumbDragIndex : Number(rawFrom);
             if(!Number.isFinite(from) || from < 0 || from === index || !items[index]?.nodeId) return;
@@ -9391,6 +13146,16 @@ function bindInputThumbsDrag(node, items){
             el.classList.remove('drop-before', 'drop-after');
         });
         el.addEventListener('drop', e => {
+            const manualFromKey = e.dataTransfer.getData('application/x-smart-manual-ref');
+            if(manualFromKey){
+                if(!manualRefKeys.has(key) || manualFromKey === key) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const placement = inputThumbDropPlacement(el, e);
+                clearInputThumbDropMarkers();
+                reorderManualInputRefs(node, manualFromKey, key, placement);
+                return;
+            }
             const rawFrom = e.dataTransfer.getData('application/x-smart-input-thumb');
             const from = rawFrom === '' ? thumbDragIndex : Number(rawFrom);
             if(!Number.isFinite(from) || from < 0 || from === index || !items[index]?.nodeId) return;
@@ -9401,6 +13166,24 @@ function bindInputThumbsDrag(node, items){
             reorderInputThumb(node, items, from, index, placement);
         });
     });
+}
+function reorderManualInputRefs(currentNode, fromKey, targetKey, placement='before'){
+    if(!currentNode || !fromKey || !targetKey || fromKey === targetKey) return false;
+    const refs = Array.isArray(currentNode.manualInputRefs) ? currentNode.manualInputRefs.slice() : [];
+    const from = refs.findIndex(item => inputRefKey(item) === fromKey);
+    const target = refs.findIndex(item => inputRefKey(item) === targetKey);
+    if(from < 0 || target < 0 || from === target) return false;
+    pushUndo();
+    const [moved] = refs.splice(from, 1);
+    let insertAt = refs.findIndex(item => inputRefKey(item) === targetKey);
+    if(insertAt < 0) return false;
+    if(placement === 'after') insertAt += 1;
+    refs.splice(insertAt, 0, moved);
+    currentNode.manualInputRefs = refs;
+    if(inputThumbsRow) delete inputThumbsRow.dataset.thumbsSig;
+    renderInputThumbsRow(currentNode);
+    scheduleSave();
+    return true;
 }
 function inputThumbDropPlacement(el, event){
     const rect = el.getBoundingClientRect();
@@ -9491,6 +13274,8 @@ function reorderInputThumb(currentNode, items, from, to, placement='before'){
     // Reorder within a source group's images first; separate input nodes use the
     // current node's input order, with a visual-position swap as a final fallback.
     if(from < 0 || to < 0 || from >= items.length || to >= items.length) return;
+    // 强制让缩略图条在重排后重建（绕过 renderInputThumbsRow 的“无变化跳过”缓存），否则顺序看起来没变。
+    if(inputThumbsRow) delete inputThumbsRow.dataset.thumbsSig;
     const fromImg = items[from];
     const toImg = items[to];
     if(!fromImg || !toImg) return;
@@ -9509,6 +13294,21 @@ function reorderInputThumb(currentNode, items, from, to, placement='before'){
         }
         render();
         scheduleSave();
+        return;
+    }
+    // 分组：缩略图来自各成员节点，跨成员拖动应改变 group.items 的成员顺序（= 图1234 的编号顺序），
+    // 而不是去交换节点的画布位置（那只改了图层上下层级）。
+    if(isSmartGroupNode(currentNode) && Array.isArray(currentNode.items)
+        && fromImg.nodeId !== toImg.nodeId
+        && currentNode.items.includes(fromImg.nodeId) && currentNode.items.includes(toImg.nodeId)){
+        const next = movedBeforeAfterIds(currentNode.items.slice(), fromImg.nodeId, toImg.nodeId, placement);
+        if(!sameOrderedIds(currentNode.items, next)){
+            pushUndo();
+            currentNode.items = next;
+            if(inputThumbsRow) delete inputThumbsRow.dataset.thumbsSig;
+            render();
+            scheduleSave();
+        }
         return;
     }
     const canReorderSources = currentNode && fromImg.nodeId && toImg.nodeId;
@@ -9717,7 +13517,7 @@ function setSmartDropCopyEffect(e, includeAsset=false){
     }
 }
 async function uploadFiles(files){
-    const supported = [...(files || [])].filter(isSupportedUploadFile);
+    const supported = [...(files || [])].filter(isSupportedUploadFile).slice(0, SMART_UPLOAD_MAX);
     if(!supported.length) return [];
     const form = new FormData();
     supported.forEach(file => form.append('files', file, file.name || 'media'));
@@ -9732,12 +13532,22 @@ async function uploadFiles(files){
 }
 function appendImagesToSmartNode(uploaded, targetId='', opts={}){
     const images = [...(uploaded || [])].filter(file => file?.url);
-    if(!images.length) return;
-    let node = nodes.find(n => n.id === targetId) || selectedNode();
+    if(!images.length) return null;
+    const minimaxTarget = nodes.find(n => n.id === targetId && n.type === 'smart-minimax');
+    if(minimaxTarget){
+        smartMinimaxAddRefs(minimaxTarget, images.map(file => ({...file, kind:file.kind || mediaKindForItem(file)})));
+        selectedId = minimaxTarget.id;
+        render();
+        scheduleSave();
+        return minimaxTarget;
+    }
+    const targetGroup = nodes.find(n => n.id === targetId && isSmartGroupNode(n));
+    let node = targetGroup ? null : (nodes.find(n => n.id === targetId) || selectedNode());
     if(node && !isSmartImageNode(node)) node = null;
     if(opts.forceNew) node = null;
     if(!node){
-        const center = opts.point || viewportCenter();
+        const groupRect = targetGroup ? nodeRect(targetGroup) : null;
+        const center = opts.point || (groupRect ? {x:groupRect.x + groupRect.width / 2, y:groupRect.y + groupRect.height / 2} : viewportCenter());
         undoSuppressed = true;
         node = createImageNodeAt(center, []);
         undoSuppressed = false;
@@ -9753,13 +13563,15 @@ function appendImagesToSmartNode(uploaded, targetId='', opts={}){
         delete node.h;
     }
     if(node.images.length === 1){ node.title = uploadTitleForItems(node.images, node.title || 'Image'); delete node.w; delete node.h; }
+    if(targetGroup) addNodeToSmartGroup(targetGroup, node);
     selectedId = node.id;
     render();
     scheduleSave();
+    return node;
 }
 async function handleFiles(files, targetId='', opts={}){
     try {
-        const fileList = [...(files || [])].filter(isSupportedUploadFile);
+        const fileList = [...(files || [])].filter(isSupportedUploadFile).slice(0, SMART_UPLOAD_MAX);
         if(!fileList.length) return;
         const uploaded = await uploadFiles(fileList);
         if(!uploaded.length) return;
@@ -9772,7 +13584,7 @@ async function importSmartLocalImages(paths){
     const response = await fetch('/api/ai/import-local-image', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({paths})
+        body:JSON.stringify({paths:(paths || []).slice(0, SMART_UPLOAD_MAX)})
     });
     if(!response.ok) throw new Error(await smartResponseErrorMessage(response, tr('smart.toastUploadFail')));
     const data = await response.json();
@@ -9794,7 +13606,7 @@ async function handleSmartImageDropPayload(payload, targetId='', opts={}){
 }
 function sizeForRun(sourceSettings=settings){
     const fallbackResolution = sourceSettings.engine === 'api' && isGptImageAutoSizeModel(sourceSettings.model)
-        ? 'auto'
+        ? defaultSmartApiResolution(sourceSettings.model)
         : '1k';
     return apiImageSize(sourceSettings.ratio || 'square', sourceSettings.resolution || fallbackResolution, sourceSettings.customRatio || '', sourceSettings.customSize || '') || '1024x1024';
 }
@@ -10008,8 +13820,10 @@ function connectInputNode(fromId, toId){
     const to = nodes.find(n => n.id === toId);
     if(!from || !to || from.id === to.id) return false;
     if(to.type === 'smart-loop'){
-        const looksImage = isSmartImageNode(from) || (from.type === 'smart-loop' && from.imageInput);
-        const looksPrompt = from.type === 'smart-prompt' || (from.type === 'smart-loop' && from.showPrompt);
+        const groupImages = isSmartGroupNode(from) ? imagesForNode(from).filter(img => img?.url) : [];
+        const groupPrompts = isSmartGroupNode(from) ? promptTextItemsForNode(from).filter(Boolean) : [];
+        const looksImage = isSmartImageNode(from) || groupImages.length > 0 || (from.type === 'smart-loop' && from.imageInput);
+        const looksPrompt = from.type === 'smart-prompt' || groupPrompts.length > 0 || (from.type === 'smart-loop' && from.showPrompt);
         if(looksImage && !to.imageInput) to.imageInput = true;
         if(looksPrompt && !to.showPrompt) to.showPrompt = true;
         if(looksImage || looksPrompt) fitSmartLoopNode(to);
@@ -10064,6 +13878,15 @@ function cleanupDetachedRunInputRefs(){
     return changed;
 }
 function imagesForNode(node){
+    if(isSmartGroupNode(node)){
+        return smartGroupImageRefs(node).map((ref, index) => ({
+            ...ref.item,
+            nodeId:ref.nodeId,
+            imageIndex:ref.index,
+            groupNodeId:node.id,
+            groupImageIndex:index
+        }));
+    }
     return (node?.images || []).map((img, index) => ({...imageForDisplay(img), nodeId:node.id, imageIndex:index}));
 }
 function nodeHasReferenceContent(node){
@@ -10101,6 +13924,16 @@ function smartLoopPromptFieldValues(node){
 function smartLoopActivePromptFieldValues(node){
     return smartLoopPromptFieldValues(node).filter(Boolean);
 }
+function smartLoopDefaultPromptText(){
+    return tr('smart.loopDefaultPrompt') || '现在生成第《计数》张卖点图片';
+}
+function isSmartLoopDefaultPrompt(text){
+    const value = String(text || '').trim();
+    if(!value) return false;
+    return value === smartLoopDefaultPromptText()
+        || value === '现在生成第《计数》张卖点图片'
+        || value === 'Generate selling-point image 《计数》';
+}
 function setSmartLoopPromptFieldValues(node, values){
     if(!node || node.type !== 'smart-loop') return;
     const fields = (values || []).map(text => String(text || '').trim());
@@ -10126,14 +13959,10 @@ function smartLoopInputPromptItems(node){
     if(!node?.showPrompt || smartLoopPromptVisiting.has(node.id)) return [];
     smartLoopPromptVisiting.add(node.id);
     try {
-        return inputNodesFor(node).flatMap(input => {
-            if(input.type === 'smart-prompt') return String(input.text || '').trim() ? [String(input.text || '').trim()] : [];
-            if(input.type === 'smart-loop') {
-                const text = smartLoopPrompt(input);
-                return text ? [text] : [];
-            }
-            return [];
-        }).filter(Boolean);
+        return inputNodesFor(node)
+            .flatMap(input => promptTextItemsForNode(input))
+            .map(text => String(text || '').trim())
+            .filter(Boolean);
     } finally {
         smartLoopPromptVisiting.delete(node.id);
     }
@@ -10153,7 +13982,8 @@ function smartLoopPrompt(node, ctx=smartLoopContext){
     const total = Math.max(1, Number(ctx?.total || count) || count);
     const selected = smartLoopSelectedInputPrompt(node, ctx);
     const localPrompt = smartLoopSelectedLocalPrompt(node, ctx);
-    const combined = [selected, localPrompt].map(text => String(text || '').trim()).filter(Boolean).join('\n\n');
+    const effectiveLocalPrompt = selected && isSmartLoopDefaultPrompt(localPrompt) ? '' : localPrompt;
+    const combined = [selected, effectiveLocalPrompt].map(text => String(text || '').trim()).filter(Boolean).join('\n\n');
     return String(combined || '')
         .replaceAll('《计数》', String(index))
         .replaceAll('[计数]', String(index))
@@ -10185,6 +14015,7 @@ function smartLoopPreviewImages(node){
     }).filter(img => img?.url);
 }
 function outputImagesForNode(node, consume=false, ctx=smartLoopContext){
+    if(node?.type === 'smart-group') return imagesForNode(node).filter(img => img?.url);
     if(node?.type === 'smart-loop') return smartLoopInputImages(node, ctx);
     const roundOutputs = ctx?.roundOutputs;
     if(node?.id && roundOutputs && typeof roundOutputs.get === 'function' && roundOutputs.has(node.id)){
@@ -10197,12 +14028,13 @@ function selfReferenceImagesForNode(node, consume=false, ctx=smartLoopContext){
 }
 function textForNode(node, ctx=smartLoopContext){
     if(!node) return '';
-    if(node.type === 'smart-prompt') return node.text || '';
+    if(node.type === 'smart-prompt') return promptNodePromptItems(node).join('\n\n');
     if(node.type === 'smart-loop') return smartLoopPrompt(node, ctx);
+    if(node.type === 'smart-group') return smartGroupMembers(node).map(member => textForNode(member, ctx)).filter(Boolean).join('\n\n');
     return '';
 }
 function promptInputNodesFor(node){
-    return inputNodesFor(node).filter(input => input?.type === 'smart-prompt' || input?.type === 'smart-loop');
+    return inputNodesFor(node).filter(input => input?.type === 'smart-prompt' || input?.type === 'smart-loop' || input?.type === 'smart-group');
 }
 function inputPromptTextFor(node, ctx=smartLoopContext){
     const directText = promptInputNodesFor(node).map(input => textForNode(input, ctx)).filter(Boolean);
@@ -10242,6 +14074,16 @@ function inputRefKey(img){
 function blockedInputRefKeys(node){
     return new Set(Array.isArray(node?.blockedInputRefs) ? node.blockedInputRefs.filter(Boolean) : []);
 }
+function manualReferenceImagesFor(node){
+    if(!node || !Array.isArray(node.manualInputRefs)) return [];
+    return node.manualInputRefs.filter(img => img?.url).map((img, index) => ({
+        ...img,
+        kind:img.kind || mediaKindForItem(img),
+        name:img.name || `图${index + 1}`,
+        imageIndex:Number.isFinite(Number(img.imageIndex)) ? Number(img.imageIndex) : index,
+        manualAdded:true
+    }));
+}
 function isInputRefBlocked(node, img){
     if(!node || !img?.url) return false;
     return blockedInputRefKeys(node).has(inputRefKey(img));
@@ -10265,10 +14107,12 @@ function toggleInputRefBlocked(node, img){
 function defaultReferenceImagesFor(node, consume=false, ctx=smartLoopContext){
     if(!node) return [];
     const self = selfReferenceImagesForNode(node, consume, ctx).filter(img => img?.url);
-    const upstream = defaultInputImagesFor(node, consume, ctx);
-    if(smartImageUsesWorkflowInput(node, ctx)) return uniqueReferenceImages(upstream);
-    if(self.length) return uniqueReferenceImages(self);
-    return uniqueReferenceImages(upstream);
+    const upstream = (smartImageUsesWorkflowInput(node, ctx) ? workflowInputImagesFor(node, consume, ctx) : inputImagesFor(node, consume, ctx))
+        .filter(img => img?.url);
+    const manual = manualReferenceImagesFor(node);
+    if(smartImageUsesWorkflowInput(node, ctx)) return uniqueReferenceImages([...upstream, ...manual]);
+    if(self.length) return uniqueReferenceImages([...self, ...upstream, ...manual]);
+    return uniqueReferenceImages([...upstream, ...manual]);
 }
 function lineConnectionsFor(node){
     if(!node) return [];
@@ -10340,6 +14184,7 @@ function uniqueReferenceImages(images){
     (images || []).forEach((img, index) => {
         if(!img?.url || seen.has(img.url)) return;
         seen.add(img.url);
+        if(refs.length >= SMART_REFERENCE_IMAGE_MAX) return;
         refs.push({
             ...img,
             name:img.name || `图${refs.length + 1}`,
@@ -10354,7 +14199,7 @@ function visibleReferenceImagesFor(node){
     return uniqueReferenceImages([...base, ...collectMentionedImagesFromPrompt()]);
 }
 function inputMentionCandidateImages(node){
-    const current = node ? lineImagesFor(node) : [];
+    const current = node ? [...lineImagesFor(node), ...manualReferenceImagesFor(node)] : [];
     const seen = new Set();
     return current.filter(img => {
         if(!img?.url || seen.has(img.url)) return false;
@@ -10407,6 +14252,9 @@ function referenceImagesFor(node){
 function closeMentionPicker(){
     mentionPicker.classList.remove('open');
     mentionPicker.innerHTML = '';
+    mentionAnchorEl = null;
+    mentionInsertMode = 'token';
+    if(selectedNode()) renderInputThumbsRow(selectedNode());
 }
 function saveMentionRange(){
     const sel = window.getSelection();
@@ -10480,6 +14328,13 @@ function renderMentionPicker(source){
     `;
     mentionPicker._items = candidates;
     bindSmartPreviewImageFallbacks(mentionPicker);
+    if(mentionInsertMode === 'manual-ref'){
+        placeMentionPickerInComposerCard();
+        renderInputThumbsRow(selectedNode());
+        mentionAnchorEl = inputThumbsRow?.querySelector('[data-input-add-reference]') || inputThumbsRow;
+    } else {
+        placeMentionPickerInPromptRow();
+    }
     positionMentionPickerAtCaret();
     mentionPicker.classList.add('open');
     mentionPicker.querySelectorAll('[data-mention-source]').forEach(btn => {
@@ -10509,7 +14364,9 @@ function renderMentionPicker(source){
     mentionPicker.querySelectorAll('[data-mention-index]').forEach(btn => {
         btn.addEventListener('mousedown', e => {
             e.preventDefault(); e.stopPropagation();
-            insertMentionToken(mentionPicker._items[Number(btn.dataset.mentionIndex)]);
+            const item = mentionPicker._items[Number(btn.dataset.mentionIndex)];
+            if(mentionInsertMode === 'manual-ref') addManualReferenceToSelectedNode(item);
+            else insertMentionToken(item);
         });
     });
     refreshIcons();
@@ -10517,12 +14374,101 @@ function renderMentionPicker(source){
 function showMentionPicker(){
     const node = selectedNode();
     const hasInput = inputMentionCandidateImages(node).length > 0;
+    mentionInsertMode = 'token';
+    mentionAnchorEl = null;
+    placeMentionPickerInPromptRow();
     mentionSource = hasInput ? 'input' : 'asset';
     renderMentionPicker(mentionSource);
+}
+function setPromptCaretToEnd(){
+    if(!promptInput) return;
+    promptInput.focus();
+    const range = document.createRange();
+    range.selectNodeContents(promptInput);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    mentionRange = range.cloneRange();
+}
+function toggleAssetMentionPickerFromThumbs(){
+    if(!selectedNode()) return;
+    if(mentionInsertMode === 'manual-ref'){
+        closeMentionPicker();
+        return;
+    }
+    mentionInsertMode = 'manual-ref';
+    renderInputThumbsRow(selectedNode());
+    mentionAnchorEl = inputThumbsRow?.querySelector('[data-input-add-reference]') || inputThumbsRow;
+    renderMentionPicker('asset');
+}
+function addManualReferenceToSelectedNode(img){
+    const node = selectedNode();
+    if(!node || !img?.url) return;
+    const kind = img.kind || mediaKindForItem(img);
+    const ref = {
+        url:img.url,
+        name:img.alias || img.name || (kind === 'audio' ? '音频' : kind === 'video' ? '视频' : '图片'),
+        kind,
+        nodeId:img.nodeId || '',
+        imageIndex:Number.isFinite(Number(img.imageIndex)) ? Number(img.imageIndex) : '',
+        asset_uris:img.asset_uris || {},
+        manualAdded:true
+    };
+    if(img.originalLocalUrl) ref.originalLocalUrl = img.originalLocalUrl;
+    const refs = Array.isArray(node.manualInputRefs) ? node.manualInputRefs.slice() : [];
+    const key = inputRefKey(ref);
+    const exists = refs.some(item => inputRefKey(item) === key || item.url === ref.url);
+    if(exists){
+        closeMentionPicker();
+        return;
+    }
+    pushUndo();
+    refs.push(ref);
+    node.manualInputRefs = refs;
+    closeMentionPicker();
+    renderInputThumbsRow(node);
+    scheduleSave();
+}
+function removeManualReferenceFromSelectedNode(key){
+    const node = selectedNode();
+    if(!node || !key || !Array.isArray(node.manualInputRefs)) return;
+    const refs = node.manualInputRefs.slice();
+    const index = refs.findIndex(ref => inputRefKey(ref) === key || ref?.url === key.replace(/^url\|/, ''));
+    if(index < 0) return;
+    pushUndo();
+    refs.splice(index, 1);
+    node.manualInputRefs = refs;
+    if(!refs.length) delete node.manualInputRefs;
+    renderInputThumbsRow(node);
+    scheduleSave();
+}
+function placeMentionPickerInPromptRow(){
+    const row = promptInput?.closest?.('.prompt-row');
+    if(row && mentionPicker.parentElement !== row) row.insertBefore(mentionPicker, promptResize || null);
+}
+function placeMentionPickerInComposerCard(){
+    const card = promptInput?.closest?.('.composer-card');
+    if(card && mentionPicker.parentElement !== card) card.appendChild(mentionPicker);
 }
 function positionMentionPickerAtCaret(){
     const row = promptInput.closest('.prompt-row');
     const rowRect = row.getBoundingClientRect();
+    if(mentionAnchorEl){
+        const anchorRect = mentionAnchorEl.getBoundingClientRect();
+        const scale = (typeof viewport !== 'undefined' && Number(viewport?.scale)) || 1;
+        const safeScale = scale > 0 ? scale : 1;
+        const pickerWidth = mentionPicker.offsetWidth || 340;
+        const base = mentionPicker.offsetParent || mentionPicker.parentElement || row;
+        const baseRect = base.getBoundingClientRect();
+        const baseLogicalWidth = baseRect.width / safeScale;
+        const rawLeft = (anchorRect.right - baseRect.left) / safeScale - pickerWidth;
+        const rawTop = (anchorRect.bottom - baseRect.top) / safeScale + 2;
+        const left = Math.max(4, Math.min(rawLeft, Math.max(4, baseLogicalWidth - pickerWidth - 4)));
+        mentionPicker.style.left = `${left}px`;
+        mentionPicker.style.top = `${Math.max(2, rawTop)}px`;
+        return;
+    }
     let caretRect = null;
     const sel = window.getSelection();
     if(sel && sel.rangeCount){
@@ -10665,14 +14611,19 @@ function buildPromptRequest(node, overrideDefaultImages=null, consumeDefault=fal
             return;
         }
         if(!refMap.has(part.url)){
+            if(refs.length >= SMART_REFERENCE_IMAGE_MAX){
+                body += `@${part.name || '图片'}`;
+                return;
+            }
             refMap.set(part.url, refs.length + 1);
             refs.push({url:part.url, name:part.name || `图${refs.length + 1}`, nodeId:part.nodeId, imageIndex:part.imageIndex, kind:part.kind || 'image', asset_uris:part.asset_uris || {}, role:`image_${refs.length + 1}`});
         }
         body += `图${refMap.get(part.url)}`;
     });
     body = body.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    const groupPrompt = isSmartGroupNode(node) ? textForNode(node, ctx).trim() : '';
     const inputPrompt = inputPromptTextFor(node, ctx).trim();
-    if(inputPrompt) body = [inputPrompt, body].filter(Boolean).join('\n\n');
+    if(groupPrompt || inputPrompt) body = [groupPrompt, inputPrompt, body].filter(Boolean).join('\n\n');
     if(!body && settings.engine === 'runninghub'){
         body = rhDefaultPromptSuggestion();
     }
@@ -10772,6 +14723,7 @@ function createParallelLoopOutputNode(templateNode, sourceNode, roundIndex, roun
     // 连线到这些上游；若不清空，节点即便没有任何连线也会一直显示"上游输入xxxx"。
     output.inputNodeIds = [];
     delete output.blockedInputRefs;
+    delete output.manualInputRefs;
     nodes.push(output);
     connectInputNode(sourceNode.id, output.id);
     return output;
@@ -10838,6 +14790,7 @@ function createLoopOutputSlot(rootNode, roundIndex, roundOffset=0, options={}){
     // 连接到 root，却会因继承 root 的 inputNodeIds 而误显示上游提示词输入。
     output.inputNodeIds = [];
     delete output.blockedInputRefs;
+    delete output.manualInputRefs;
     tagLoopOutputSlot(output, rootNode, options.loopNode || null, roundIndex, options.slotIndex ?? roundOffset);
     const slots = loopOutputSlotsForRoot(rootNode).map(nodeRect);
     let y = (Number(rootNode.y) || 0) + roundOffset * ((Number(rootRect.height) || 180) + 28);
@@ -10882,18 +14835,15 @@ function extractCurrentImagesToSource(node, meta=null){
 }
 function finalizePendingNode(pendingNode, urls, meta, kind='image'){
     if(!pendingNode) return;
+    pendingNode = liveSmartNode(pendingNode);
     const ext = kind === 'video' ? 'mp4' : kind === 'audio' ? 'mp3' : kind === 'text' ? 'txt' : 'png';
-    const imgs = urls.map((item, i) => {
+    const imgs = cleanHistoryImages(urls.map((item, i) => {
         const url = typeof item === 'string' ? item : item?.url || '';
         const itemKind = (typeof item === 'object' && item.kind) || kind;
         return copyMediaSizeFields(item, {url, name:(typeof item === 'object' && item.name) || `output-${i + 1}.${ext}`, kind:itemKind, generatedResult:true});
-    }).filter(img => img.url);
+    }).filter(img => img.url));
     pendingNode.images = imgs;
-    pendingNode.pending = 0;
-    pendingNode.runFinishedAt = nowMs();
-    if(!pendingNode.runStartedAt) pendingNode.runStartedAt = meta?.createdAt || pendingNode.runFinishedAt;
-    pendingNode.runElapsedMs = Math.max(0, pendingNode.runFinishedAt - Number(pendingNode.runStartedAt || pendingNode.runFinishedAt));
-    pendingNode.runTimerHidden = false;
+    markSmartNodeComplete(pendingNode, meta);
     pendingNode.outputKind = kind;
     if(imgs.length > 1) pendingNode.title = kind === 'video' ? 'Videos' : kind === 'audio' ? 'Audios' : kind === 'text' ? 'Texts' : 'Group';
     else pendingNode.title = kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : kind === 'text' ? 'Text' : kind === 'file' ? 'File' : 'Image';
@@ -10903,7 +14853,11 @@ function finalizePendingNode(pendingNode, urls, meta, kind='image'){
     const metaTarget = pendingNode._runMetaTargetId ? nodes.find(n => n.id === pendingNode._runMetaTargetId) : pendingNode;
     if(metaTarget) attachRunMeta(metaTarget, meta);
     pendingNode.images = (pendingNode.images || []).map(img => stripImageGenerationMeta(img));
-    selectedId = pendingNode._selectAfterRunId || pendingNode.id;
+    clearSourceBusyStateIfDownstreamDone(nodes.find(n => n.id === meta?.sourceNodeId));
+    // 生成完成不抢占选择:仅当用户仍停留在该生成节点上(或当前无选择)时才切换选择;
+    // 否则保留用户当前选择 —— 支持并发生成时去调整/编辑别的卡片,A 节点的参数栏不被打断。
+    const afterRunSelection = pendingNode._selectAfterRunId || pendingNode.id;
+    if(!selectedId || selectedId === pendingNode.id) selectedId = afterRunSelection;
     delete pendingNode._runMetaTargetId;
     delete pendingNode._selectAfterRunId;
     if(activeComposerSubject?.id && selectedId === activeComposerSubject.id) lastComposerNodeId = `${selectedId}:node`;
@@ -10931,14 +14885,8 @@ function restoreSourceVisualState(node, state){
 }
 function finishLoopTargetPreviewState(node){
     if(!node) return;
-    node.pending = 0;
-    node.running = false;
-    node.queued = false;
-    delete node.pendingTasks;
-    node.runFinishedAt = nowMs();
-    if(!node.runStartedAt) node.runStartedAt = node.runFinishedAt;
-    node.runElapsedMs = Math.max(0, node.runFinishedAt - Number(node.runStartedAt || node.runFinishedAt));
-    node.runTimerHidden = false;
+    node = liveSmartNode(node);
+    markSmartNodeComplete(node);
     if((node.images || []).some(img => img?.url)){
         node.title = node.images.length > 1 ? 'Group' : 'Image';
         node.scale = node.images.length > 1 ? MEDIA_GROUP_DEFAULT_SCALE : MEDIA_NODE_DEFAULT_SCALE;
@@ -11264,10 +15212,12 @@ function cascadeOutputTitle(kind='image', count=1){
     if(Number(count) > 1) return kind === 'video' ? 'Videos' : kind === 'audio' ? 'Audios' : kind === 'text' ? 'Texts' : 'Group';
     return kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : kind === 'text' ? 'Text' : kind === 'file' ? 'File' : 'Image';
 }
+function nonPreviewOutputImages(images=[]){
+    return (images || []).filter(img => img?.url && !img.loopInputPreview);
+}
 function cleanHistoryImages(images=[]){
     const seen = new Set();
-    return (images || [])
-        .filter(img => img?.url)
+    return nonPreviewOutputImages(images)
         .map(img => stripImageGenerationMeta({...img}))
         .filter(img => {
             const key = `${img.kind || ''}|${img.url || ''}`;
@@ -11338,6 +15288,7 @@ function ensureHistoryGroupForNode(node){
 }
 function replaceOutputsToNodeWithHistory(node, additions, kind='image', meta=null, options={}){
     if(!node || !additions?.length) return [];
+    node = liveSmartNode(node);
     const beforeRight = (Number(node.x) || 0) + nodeRect(node).width;
     const existing = cleanHistoryImages(node.images || []);
     const next = cleanHistoryImages(additions);
@@ -11353,13 +15304,7 @@ function replaceOutputsToNodeWithHistory(node, additions, kind='image', meta=nul
         delete history.h;
     }
     node.images = next;
-    node.pending = 0;
-    node.running = false;
-    delete node.pendingTasks;
-    node.runFinishedAt = nowMs();
-    if(!node.runStartedAt) node.runStartedAt = meta?.createdAt || node.runFinishedAt;
-    node.runElapsedMs = Math.max(0, node.runFinishedAt - Number(node.runStartedAt || node.runFinishedAt));
-    node.runTimerHidden = false;
+    markSmartNodeComplete(node, meta);
     node.outputKind = kind;
     node.title = cascadeOutputTitle(kind, node.images.length);
     node.scale = node.images.length > 1 ? MEDIA_GROUP_DEFAULT_SCALE : MEDIA_NODE_DEFAULT_SCALE;
@@ -11374,16 +15319,19 @@ function replaceOutputsToNodeWithHistory(node, additions, kind='image', meta=nul
 }
 function appendOutputsToNode(node, additions, kind='image', options={}){
     if(!node || !additions?.length) return [];
+    node = liveSmartNode(node);
     const beforeRight = (Number(node.x) || 0) + nodeRect(node).width;
-    const existing = (node.images || []).filter(img => img?.url).map(img => stripImageGenerationMeta(img));
-    const next = additions.map(img => stripImageGenerationMeta({...img}));
+    const existing = cleanHistoryImages(node.images || []);
+    const seen = new Set(existing.map(img => `${img.kind || ''}|${img.url || ''}`));
+    const next = cleanHistoryImages(additions).filter(img => {
+        const key = `${img.kind || ''}|${img.url || ''}`;
+        if(seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+    if(!next.length) return [];
     node.images = [...existing, ...next];
-    node.pending = 0;
-    node.running = false;
-    node.runFinishedAt = nowMs();
-    if(!node.runStartedAt) node.runStartedAt = node.runFinishedAt;
-    node.runElapsedMs = Math.max(0, node.runFinishedAt - Number(node.runStartedAt || node.runFinishedAt));
-    node.runTimerHidden = false;
+    markSmartNodeComplete(node);
     node.outputKind = kind;
     node.title = node.images.length > 1 ? (kind === 'video' ? 'Videos' : kind === 'audio' ? 'Audios' : kind === 'text' ? 'Texts' : 'Group') : (kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : kind === 'text' ? 'Text' : kind === 'file' ? 'File' : 'Image');
     delete node.w;
@@ -11455,6 +15403,8 @@ async function waitSmartComfyTaskResult(taskId){
         const res = await fetch(`/api/canvas-comfy-tasks/${encodeURIComponent(taskId)}`);
         if(!res.ok) throw new Error(await smartResponseErrorMessage(res, tr('smart.errRunFailed')));
         const data = await res.json();
+        const readyResult = data?.result || data?.outputs || data?.images || data?.videos || data?.audios || data?.texts;
+        if(readyResult && resultMediaUrls(readyResult).length) return data.result || data;
         if(data.status === 'succeeded') return data.result || {};
         if(data.status === 'failed') throw new Error(data.error || tr('smart.errRunFailed'));
         await sleep(1600);
@@ -11496,6 +15446,17 @@ function buildPromptRequestForNode(node, defaultImages, ctx=smartLoopContext){
 async function generateUrlsForCurrentSettings(node, prompt, refs, runSettings=settings){
     const activeSettings = runSettings || settings;
     if(activeSettings.engine === 'comfy') return generateComfyUrlsWithSettings(activeSettings, prompt, refs);
+    if(activeSettings.engine === 'runninghub' && runningHubSelectedModel(activeSettings)){
+        const taskResult = await runApiGeneration(prompt, refs, runningHubModelApiSettings(activeSettings));
+        const taskIds = Array.isArray(taskResult?.taskIds) ? taskResult.taskIds : [];
+        if(taskIds.length){
+            const settled = await Promise.all(taskIds.map(taskId => pollSmartCanvasTask(taskId)));
+            const urls = settled.flatMap(result => resultMediaUrls(result?.image_items?.length ? result.image_items : (result?.images?.length ? result.images : result))).filter(Boolean);
+            return {urls, kind:mediaKindForUrls(urls, 'image')};
+        }
+        const urls = resultMediaUrls(taskResult);
+        return {urls, kind:mediaKindForUrls(urls, 'image')};
+    }
     if(isApiLikeEngine(activeSettings.engine) && activeSettings.apiKind === 'video'){
         return {urls:await runApiVideoGeneration(prompt, refs, activeSettings), kind:'video'};
     }
@@ -11504,7 +15465,7 @@ async function generateUrlsForCurrentSettings(node, prompt, refs, runSettings=se
         const taskIds = Array.isArray(taskResult?.taskIds) ? taskResult.taskIds : [];
         if(taskIds.length){
             const settled = await Promise.all(taskIds.map(taskId => pollSmartCanvasTask(taskId)));
-            const urls = settled.flatMap(result => resultMediaUrls(result?.images || result)).filter(Boolean);
+            const urls = settled.flatMap(result => resultMediaUrls(result?.image_items?.length ? result.image_items : (result?.images?.length ? result.images : result))).filter(Boolean);
             return {urls, kind:mediaKindForUrls(urls, 'image')};
         }
         const urls = resultMediaUrls(taskResult);
@@ -11577,7 +15538,7 @@ async function runCascadeStepIntoNode(sourceNode, targetNode, inputRefs, ctx=sma
     if(!sourceNode || !targetNode || !outputNode) return [];
     const requestNode = sourceNode?.type === 'smart-loop' ? targetNode : sourceNode;
     const previousSettings = cloneSmartSettings(settings);
-    const runSettings = {...cloneSmartSettings(settings), ...cloneSmartSettings(smartSettingsForNode(requestNode) || {})};
+    const runSettings = smartLoopRoundSettings({...cloneSmartSettings(settings), ...cloneSmartSettings(smartSettingsForNode(requestNode) || {})}, ctx);
     settings = runSettings;
     const outpaintSize = validOutpaintSize(requestNode);
     const selfRefs = sourceNode?.type === 'smart-loop' ? [] : selfReferenceImagesForNode(sourceNode, false, ctx).filter(img => img?.url);
@@ -11670,16 +15631,17 @@ async function runCascadeStepIntoNode(sourceNode, targetNode, inputRefs, ctx=sma
             return [];
         }
         outputNode.running = false;
-        addSmartGenerationLog({run:runLog, outputs:[], runMs:nowMs() - runLogStart, error:e.message || String(e)});
+        if(!e?.smartGenerationLogged) addSmartGenerationLog({run:runLog, outputs:[], runMs:nowMs() - runLogStart, error:e.message || String(e)});
         render();
         throw e;
     }
 }
 async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, ctx){
     if(!loopNode || !rootNode || !outputSlot) return [];
+    outputSlot = liveSmartNode(outputSlot);
     const previousSettings = cloneSmartSettings(settings);
     const edgeKey = `${rootNode.id}->${outputSlot.id}`;
-    const runSettings = {...cloneSmartSettings(settings), ...cloneSmartSettings(smartSettingsForNode(rootNode) || {})};
+    const runSettings = smartLoopRoundSettings({...cloneSmartSettings(settings), ...cloneSmartSettings(smartSettingsForNode(rootNode) || {})}, ctx);
     settings = runSettings;
     try {
         const refsForRequest = outputImagesForNode(loopNode, true, ctx).filter(img => img?.url);
@@ -11712,7 +15674,7 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
         const runPath = smartCascadePathForCtx(ctx);
         if(runPath?.states) {
             runPath.states[edgeKey] = 'active';
-            refreshConnectionLayer();
+            scheduleConnectionLayerRefresh();
         }
         render();
         settings = previousSettings;
@@ -11738,7 +15700,7 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
             render();
             scheduleSave();
             await saveCanvas();
-            await resumeSmartPendingNode(outputSlot);
+            await resumeSmartPendingNode(outputSlot, {run:runLog, runLogStart});
             if(outputSlot.jimengPending || smartRecoverableImageTask(outputSlot)){
                 outputSlot.queued = false;
                 return [];
@@ -11758,11 +15720,16 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
                 const url = typeof item === 'string' ? item : item?.url || '';
                 return stripImageGenerationMeta(copyMediaSizeFields(item, {url, name:(typeof item === 'object' && item.name) || `output-${i + 1}.${ext}`, kind:(typeof item === 'object' && item.kind) || result.kind, generatedResult:true}));
             }).filter(item => item.url);
+            outputSlot = liveSmartNode(outputSlot);
+            outputSlot.images = nonPreviewOutputImages(outputSlot.images);
             replaceOutputsToNodeWithHistory(outputSlot, additions, result.kind, meta, {skipShift:Boolean(ctx?.nodeId)});
         }
+        outputSlot = liveSmartNode(outputSlot);
+        markSmartNodeComplete(outputSlot, meta);
+        clearSourceBusyStateIfDownstreamDone(rootNode);
         if(runPath?.states) {
             runPath.states[edgeKey] = 'done';
-            refreshConnectionLayer();
+            scheduleConnectionLayerRefresh();
         }
         addSmartGenerationLog({run:{...runLog, kind:result.kind || logKind}, outputs:result.urls, runMs:nowMs() - runLogStart});
         return rememberRoundOutputs(ctx, outputSlot, additions);
@@ -11907,7 +15874,7 @@ async function runSmartCascade(targetNode=null){
         graph.edges.forEach(edge => { runStates[edge.key] = 'wait'; });
         runState.runPath = {states:runStates};
         smartCascadeRunPath = runState.runPath;
-        refreshConnectionLayer();
+        scheduleConnectionLayerRefresh();
         updateComposer();
     }
     try {
@@ -11942,7 +15909,7 @@ async function runSmartCascade(targetNode=null){
                     sourceLoopPrompts.forEach(loopNode => {
                         runState.runPath.states[`${loopNode.id}->${source.id}`] = 'done';
                     });
-                    refreshConnectionLayer();
+                    scheduleConnectionLayerRefresh();
                 }
                 if(loopPrompts.length && targets.length > 1){
                     const firstLoop = loopPrompts[0];
@@ -11951,7 +15918,7 @@ async function runSmartCascade(targetNode=null){
                     const selectedTarget = targets[(currentIndex - 1) % targets.length];
                     if(runState.runPath && firstLoop?.id && source?.id){
                         runState.runPath.states[`${firstLoop.id}->${source.id}`] = 'done';
-                        refreshConnectionLayer();
+                        scheduleConnectionLayerRefresh();
                     }
                     targets = [selectedTarget].filter(Boolean);
                 }
@@ -11974,11 +15941,11 @@ async function runSmartCascade(targetNode=null){
                             relayLoops.forEach(loopNode => {
                                 runState.runPath.states[`${loopNode.id}->${source.id}`] = 'done';
                             });
-                            refreshConnectionLayer();
+                            scheduleConnectionLayerRefresh();
                         }
                         if(runState.runPath){
                             runState.runPath.states[edgeKey] = 'active';
-                            refreshConnectionLayer();
+                            scheduleConnectionLayerRefresh();
                         }
                         if(target.type === 'smart-loop'){
                             outputs = outputImagesForNode(source, true, ctx).filter(img => img?.url);
@@ -12001,7 +15968,7 @@ async function runSmartCascade(targetNode=null){
                     }
                     if(runState.runPath){
                         runState.runPath.states[edgeKey] = 'done';
-                        refreshConnectionLayer();
+                        scheduleConnectionLayerRefresh();
                     }
                     const refs = target.type === 'smart-loop' ? sharedRefs : (index === 0 ? sharedRefs : cascadeRefsFromOutputs(outputs, target));
                     producedRefs.set(target.id, refs);
@@ -12072,6 +16039,7 @@ function runSmartCascadeFromLoop(loopId){
 }
 async function runGeneration(){
     const node = selectedNode();
+    if(node?.type === 'smart-minimax') return runMinimaxNode(node.id);
     const request = buildPromptRequest(node, null, true, smartLoopContext);
     const prompt = request.prompt.trim();
     if(!node) return;
@@ -12109,9 +16077,9 @@ async function runGeneration(){
         ? (settings.comfyMode === 'text' || settings.comfyMode === 'enhance' || settings.comfyMode === 'edit' || settings.comfyMode === 'custom' ? 1 : 1)
         : Math.max(1, Math.min(8, Number(settings.count || 1)));
     const apiConcurrentRun = isApiLikeEngine(settings.engine) || settings.engine === 'runninghub' || settings.engine === 'modelscope' || settings.engine === 'comfy';
-    const nodeHasImages = (node.images || []).some(img => img?.url);
+    const nodeHasImages = isSmartGroupNode(node) ? imagesForNode(node).some(img => img?.url) : (node.images || []).some(img => img?.url);
     const workflowModeRun = smartImageUsesWorkflowInput(node, smartLoopContext);
-    const sourceVisualState = nodeHasImages && !workflowModeRun ? {
+    const sourceVisualState = isSmartImageNode(node) && nodeHasImages && !workflowModeRun ? {
         images:(node.images || []).map(img => ({...img})),
         title:node.title,
         w:node.w,
@@ -12122,9 +16090,11 @@ async function runGeneration(){
     pushUndo();
     let extracted = null;
     let branchNode = null;
-    const pendingMeta = nodeHasImages && !workflowModeRun ? stripRunInputMeta(meta) : meta;
+    const groupRun = isSmartGroupNode(node);
+    const shouldCreateBranchOutput = groupRun || (nodeHasImages && !workflowModeRun);
+    const pendingMeta = shouldCreateBranchOutput ? stripRunInputMeta(meta) : meta;
     undoSuppressed = true;
-    if(nodeHasImages && !workflowModeRun) branchNode = createPendingOutputFromSource(node, expectedCount, pendingMeta, {connectSource:false, selectOutput:true, refs});
+    if(shouldCreateBranchOutput) branchNode = createPendingOutputFromSource(node, expectedCount, pendingMeta, {connectSource:false, selectOutput:true, refs});
     undoSuppressed = false;
     const pendingNode = branchNode || node;
     if(extracted) pendingNode._runMetaTargetId = extracted.id;
@@ -12151,7 +16121,7 @@ async function runGeneration(){
         if(settings.engine === 'comfy'){
             await runComfyGeneration(pendingNode, prompt, refs, pendingNode, pendingMeta);
             if(sourceVisualState) restoreSourceVisualState(node, sourceVisualState);
-            addSmartGenerationLog({run:runLog, outputs:(pendingNode.images || []).map(img => img.url).filter(Boolean), runMs:nowMs() - runLogStart});
+            addSmartGenerationLog({run:runLog, outputs:pendingNode.images || [], runMs:nowMs() - runLogStart});
             settings = previousSettings;
             return;
         }
@@ -12166,12 +16136,15 @@ async function runGeneration(){
             scheduleSave();
             return;
         }
-        const outImages = settings.engine === 'runninghub'
-            ? await runRunningHubGeneration(prompt, refs)
-            : settings.engine === 'modelscope'
+        const rhModelMode = settings.engine === 'runninghub' && Boolean(runningHubSelectedModel(settings));
+        const outImages = rhModelMode
+            ? await runApiGeneration(prompt, refs, runningHubModelApiSettings(settings))
+            : settings.engine === 'runninghub'
+                ? await runRunningHubGeneration(prompt, refs)
+                : settings.engine === 'modelscope'
                 ? await runModelscopeGeneration(prompt, refs)
                 : await runApiGeneration(prompt, refs);
-        if(isApiLikeEngine(settings.engine)){
+        if(isApiLikeEngine(settings.engine) || rhModelMode){
             const taskIds = Array.isArray(outImages?.taskIds) ? outImages.taskIds : [];
             if(!taskIds.length) throw new Error(tr('smart.errRunFailed'));
             pendingNode.pendingTasks = taskIds.map(taskId => ({taskId, kind:'image', providerId:outImages.providerId, model:outImages.model}));
@@ -12182,7 +16155,7 @@ async function runGeneration(){
             render();
             scheduleSave();
             await saveCanvas();
-            await resumeSmartPendingNode(pendingNode);
+            await resumeSmartPendingNode(pendingNode, {run:runLog, runLogStart});
             if(pendingNode.jimengPending || smartRecoverableImageTask(pendingNode)){
                 if(sourceVisualState) restoreSourceVisualState(node, sourceVisualState);
                 clearPromptInput({preserveDraft:true});
@@ -12193,7 +16166,7 @@ async function runGeneration(){
             if(!(pendingNode.images || []).length) throw new Error(tr('smart.errNoOutImages'));
             if(outpaintSize) delete node.outpaintSize;
             if(sourceVisualState) restoreSourceVisualState(node, sourceVisualState);
-            addSmartGenerationLog({run:runLog, outputs:(pendingNode.images || []).map(img => img.url).filter(Boolean), runMs:nowMs() - runLogStart});
+            addSmartGenerationLog({run:runLog, outputs:pendingNode.images || [], runMs:nowMs() - runLogStart});
             clearPromptInput({preserveDraft:true});
             settings = previousSettings;
             scheduleSave();
@@ -12230,7 +16203,7 @@ async function runGeneration(){
         }
         if(extracted) restoreFromExtraction(node, extracted);
         delete pendingNode._runMetaTargetId;
-        addSmartGenerationLog({run:runLog, outputs:[], runMs:nowMs() - runLogStart, error:e.message || String(e)});
+        if(!e?.smartGenerationLogged) addSmartGenerationLog({run:runLog, outputs:[], runMs:nowMs() - runLogStart, error:e.message || String(e)});
         toast((e.message || tr('smart.errRunFailed')).slice(0, 160));
     } finally {
         if(!apiConcurrentRun){
@@ -12243,7 +16216,7 @@ async function runGeneration(){
 async function runPromptLLMNode(nodeId){
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'smart-prompt') return;
-    const message = (node.llmInstruction || node.text || '').trim();
+    const message = promptNodeLLMInputText(node).trim();
     if(!message){ toast(tr('smart.promptLlmNeedText')); return; }
     const systemPrompt = (node.llmSystemPrompt || '').trim();
     node.llmEnabled = true;
@@ -12292,12 +16265,50 @@ function comfyFieldKind(field){
 async function runApiGeneration(prompt, refs, runSettings=settings){
     if(!runSettings.provider_id || !runSettings.model) throw new Error(tr('smart.errNoApiModel'));
     const count = Math.max(1, Math.min(8, Number(runSettings.count || 1)));
-    const payload = {prompt, provider_id:runSettings.provider_id, model:runSettings.model, size:sizeForRun(runSettings), quality:runSettings.quality || 'auto', n:1, reference_images:imageRefsOnly(refs)};
+    const payload = {
+        prompt,
+        provider_id:runSettings.provider_id,
+        model:runSettings.model,
+        size:sizeForRun(runSettings),
+        aspect_ratio:API_RATIO_VALUES[runSettings.ratio] || (runSettings.ratio === 'custom' ? String(runSettings.customRatio || '').trim() : ''),
+        resolution:['1k','2k','4k'].includes(runSettings.resolution) ? runSettings.resolution : '',
+        quality:runSettings.quality || 'auto',
+        n:1,
+        reference_images:imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX)
+    };
     const tasks = await Promise.all(Array.from({length:count}, () => fetch('/api/canvas-image-tasks', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(async r => {
         if(!r.ok) throw new Error(await r.text());
         return r.json();
     })));
     return {taskIds:tasks.map(task => task.task_id).filter(Boolean), count, providerId:payload.provider_id, model:payload.model};
+}
+function smartCompactJson(value, max=4200){
+    let text = '';
+    try {
+        text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    } catch(e) {
+        text = String(value || '');
+    }
+    text = String(text || '').trim();
+    return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+function smartDetailedError(message, details={}){
+    const err = new Error(String(message || tr('smart.errRunFailed')));
+    err.smartDetails = details || {};
+    if(details?.taskId) err.taskId = details.taskId;
+    return err;
+}
+function runningHubPayloadError(stage, data, fallback, extra={}){
+    const detailObj = data?.detail && typeof data.detail === 'object' ? data.detail : null;
+    const rawDetail = detailObj?.message || data?.detail || data?.error || data?.message || data?.failReason || data?.msg || fallback || tr('smart.rhFailed');
+    const detail = typeof rawDetail === 'object' ? smartCompactJson(rawDetail, 1200) : String(rawDetail || '');
+    const raw = detailObj?.raw || data?.raw || data?.data?.raw || data;
+    const code = detailObj?.code ?? data?.code ?? data?.data?.code ?? raw?.code ?? '';
+    const taskId = detailObj?.taskId || detailObj?.task_id || data?.taskId || data?.task_id || data?.data?.taskId || extra.taskId || '';
+    const parts = [`RunningHub ${stage}失败`, detail].filter(Boolean);
+    if(taskId) parts.push(`taskId=${taskId}`);
+    if(code !== '') parts.push(`code=${code}`);
+    return smartDetailedError(parts.join('：'), {stage, taskId, code, raw, ...(detailObj || {}), ...extra});
 }
 async function runRunningHubGeneration(prompt, refs, runSettings=settings){
     const ref = selectedRunningHubRef(runSettings);
@@ -12313,30 +16324,41 @@ async function runRunningHubGeneration(prompt, refs, runSettings=settings){
     const body = mode === 'workflow'
         ? {workflowId:ref.id, nodeInfoList, useWallet:runSettings.rhPayment === 'wallet', ...workflowExtras}
         : {webappId:ref.id, nodeInfoList, instanceType:runSettings.rhInstanceType || '', useWallet:runSettings.rhPayment === 'wallet'};
+    if(mode === 'workflow') runSettings.rhWorkflowId = ref.id;
+    else runSettings.rhAppId = ref.id;
+    runSettings.rhMode = mode;
     const submit = await fetch(endpoint, {
         method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify(body)
     }).then(async r => {
-        const data = await r.json();
-        if(!r.ok || data.success === false) throw new Error(data.detail || data.error || tr('smart.rhFailed'));
+        const data = await r.clone().json().catch(async () => ({detail:await r.text().catch(() => '')}));
+        if(!r.ok || data.success === false) throw runningHubPayloadError('提交', data, tr('smart.rhFailed'), {
+            endpoint,
+            workflowId:body.workflowId || '',
+            webappId:body.webappId || '',
+            nodeInfoList:nodeInfoList.slice(0, 40),
+            hasWorkflow:Boolean(body.workflow)
+        });
         return data.data || data;
     });
     const taskId = submit.taskId;
     if(!taskId) throw new Error(tr('smart.rhNoTaskId'));
+    runSettings.rhTaskId = taskId;
+    const useWallet = runSettings.rhPayment === 'wallet';
     for(let i = 0; i < 720; i++){
         await sleep(2500);
-        const data = await fetch(`/api/runninghub/query?taskId=${encodeURIComponent(taskId)}`).then(async r => {
-            const json = await r.json();
-            if(!r.ok || json.success === false) throw new Error(json.detail || json.error || tr('smart.rhFailed'));
+        const data = await fetch(`/api/runninghub/query?taskId=${encodeURIComponent(taskId)}&useWallet=${useWallet ? '1' : '0'}`).then(async r => {
+            const json = await r.clone().json().catch(async () => ({detail:await r.text().catch(() => '')}));
+            if(!r.ok || json.success === false) throw runningHubPayloadError('查询', json, tr('smart.rhFailed'), {taskId});
             return json.data || json;
         });
         if(data.status === 'SUCCESS'){
-            const urls = data.urls || [];
+            const urls = resultMediaUrls(data.image_items?.length ? data.image_items : (data.urls || []));
             if(!urls.length) throw new Error(tr('smart.rhOutputsEmpty'));
             return urls;
         }
-        if(data.status === 'FAILED') throw new Error(data.failReason || tr('smart.rhFailed'));
+        if(data.status === 'FAILED') throw runningHubPayloadError('执行', data, data.failReason || tr('smart.rhFailed'), {taskId});
     }
     throw new Error(tr('smart.rhTimeout'));
 }
@@ -12411,7 +16433,7 @@ async function runModelscopeGeneration(prompt, refs, runSettings=settings){
     const height = Number(parsed?.height) || 1024;
     const imageUrls = [];
     if(msModel.supportsImage || msModel.acceptsImage){
-        for(const ref of refs.slice(0, 3)){
+        for(const ref of refs.slice(0, SMART_REFERENCE_IMAGE_MAX)){
             if(ref.url) imageUrls.push(await urlToBase64(ref.url).catch(() => ref.url));
         }
     }
@@ -12540,9 +16562,10 @@ async function runComfyEdit(node, prompt, refs, pendingNode, meta){
     scheduleSave();
 }
 async function comfyNameForRef(ref){
-    if(ref.comfy_name) return ref.comfy_name;
+    const localRef = String(ref?.url || '').startsWith('/assets/');
+    if(ref.comfy_name && !localRef) return ref.comfy_name;
     const response = await fetch(ref.url);
-    if(!response.ok) return ref.name || ref.url;
+    if(!response.ok) throw new Error(`无法读取参考素材「${ref.name || ref.url}」（HTTP ${response.status}）`);
     const blob = await response.blob();
     const form = new FormData();
     form.append('files', blob, ref.name || 'smart-ref.png');
@@ -12550,13 +16573,277 @@ async function comfyNameForRef(ref){
         if(!r.ok) throw new Error(await r.text());
         return r.json();
     });
-    const name = data.files?.[0]?.comfy_name || ref.name || ref.url;
-    const node = selectedNode();
-    const image = node?.images?.find(img => img.url === ref.url);
+    const name = String(data.files?.[0]?.comfy_name || '').trim();
+    if(!name) throw new Error(`参考素材「${ref.name || ref.url}」上传到 ComfyUI 失败`);
+    const node = ref.nodeId ? nodes.find(n => n.id === ref.nodeId) : null;
+    const image = node?.images?.find(img => img.url === ref.url) || (nodes || []).flatMap(n => n.images || []).find(img => img?.url === ref.url);
     if(image) image.comfy_name = name;
     ref.comfy_name = name;
     return name;
 }
+function smartMinimaxPrompt(node){
+    const seg = smartMinimaxSelectedSegment(node);
+    return String(seg?.prompt || '').trim() || String(node.promptDraftText || '').trim() || inputPromptTextFor(node) || 'Generate a cinematic video clip.';
+}
+async function smartMinimaxDynamicParams(node){
+    const seg = smartMinimaxSelectedSegment(node);
+    const duration = Math.max(0.5, Number(seg?.duration || node.duration || 8) || 8);
+    const params = {
+        "136":{},
+        "115":{aspect_ratio:seg?.aspectRatio || node.aspectRatio || '16:9 (Widescreen)', megapixels:Number(seg?.megapixels || node.megapixels || 0.4)},
+        "132":{value:duration},
+        "138":{value:smartMinimaxPrompt(node)},
+        "129":{noise_seed:Math.floor(Math.random() * 4294967295)}
+    };
+    for(let i = 0; i < SMART_MINIMAX_REF_IMAGE_MAX; i++) params["136"][`ref_images.ref_image_${i}`] = null;
+    for(let i = 0; i < SMART_MINIMAX_REF_VIDEO_MAX; i++) params["136"][`ref_videos.ref_video_${i}`] = null;
+    for(let i = 0; i < SMART_MINIMAX_REF_AUDIO_MAX; i++) params["136"][`ref_audios.ref_audio_${i}`] = null;
+    const images = smartMinimaxRefsForKind(node, 'image');
+    if(images.length > SMART_MINIMAX_REF_IMAGE_MAX) throw new Error(`MiniMax H3 最多支持 ${SMART_MINIMAX_REF_IMAGE_MAX} 张参考图`);
+    for(let i = 0; i < images.length; i++){
+        const name = await comfyNameForRef(images[i]);
+        params[String(9000 + i)] = {class_type:'LoadImage', inputs:{image:name}, _meta:{title:`MiniMax image ${i + 1}`}};
+        params["136"][`ref_images.ref_image_${i}`] = [String(9000 + i), 0];
+    }
+    const videos = smartMinimaxRefsForKind(node, 'video');
+    if(videos.length > SMART_MINIMAX_REF_VIDEO_MAX) throw new Error(`MiniMax H3 最多支持 ${SMART_MINIMAX_REF_VIDEO_MAX} 段参考视频`);
+    for(let i = 0; i < videos.length; i++){
+        const name = await comfyNameForRef(videos[i]);
+        const loadNodeId = String(9040 + i);
+        const componentsNodeId = String(9050 + i);
+        params[loadNodeId] = {class_type:'LoadVideo', inputs:{file:name}, _meta:{title:`MiniMax video ${i + 1}`}};
+        params[componentsNodeId] = {class_type:'GetVideoComponents', inputs:{video:[loadNodeId, 0]}, _meta:{title:`MiniMax video frames ${i + 1}`}};
+        params["136"][`ref_videos.ref_video_${i}`] = [componentsNodeId, 0];
+    }
+    const audios = smartMinimaxRefsForKind(node, 'audio');
+    if(audios.length > SMART_MINIMAX_REF_AUDIO_MAX) throw new Error(`MiniMax H3 最多支持 ${SMART_MINIMAX_REF_AUDIO_MAX} 段参考音频`);
+    for(let i = 0; i < audios.length; i++){
+        const name = await comfyNameForRef(audios[i]);
+        params[String(9060 + i)] = {class_type:'LoadAudio', inputs:{audio:name}, _meta:{title:`MiniMax audio ${i + 1}`}};
+        params["136"][`ref_audios.ref_audio_${i}`] = [String(9060 + i), 0];
+    }
+    return params;
+}
+function smartMinimaxReadableError(error, engine='comfyui'){
+    const text = String(error?.message || error || tr('smart.errRunFailed')).trim();
+    const jsonStart = text.indexOf('{');
+    if(jsonStart < 0) return text;
+    try {
+        const payload = JSON.parse(text.slice(jsonStart));
+        const parts = [];
+        const mainError = payload?.error;
+        if(mainError?.message) parts.push(String(mainError.message));
+        if(mainError?.details && !parts.includes(String(mainError.details))) parts.push(String(mainError.details));
+        Object.entries(payload?.node_errors || {}).slice(0, 3).forEach(([nodeId, nodeError]) => {
+            const details = (nodeError?.errors || []).slice(0, 2).map(item => item?.details || item?.message).filter(Boolean);
+            if(details.length) parts.push(`节点 ${nodeId}${nodeError?.class_type ? `（${nodeError.class_type}）` : ''}：${details.join('；')}`);
+        });
+        const prefix = engine === 'runninghub' ? 'RunningHub 工作流执行失败' : 'ComfyUI 拒绝了工作流';
+        return parts.length ? `${prefix}：${parts.join('；')}` : text;
+    } catch {
+        return text;
+    }
+}
+async function smartMinimaxRunningHubSettings(node){
+    const entry = smartMinimaxRunningHubEntry(node);
+    const workflowId = runningHubEntryId(entry, 'workflow');
+    if(!entry || !workflowId) throw new Error(`请先在 API 设置中添加「${SMART_MINIMAX_RUNNINGHUB_WORKFLOW_TITLE}」`);
+    const cached = await ensureRunningHubWorkflow(workflowId, {fetchRemote:true}).catch(() => null);
+    const fields = smartMinimaxRunningHubFieldsForConfig(
+        Array.isArray(cached?.fields) && cached.fields.length ? cached.fields : rhEntryFields(entry)
+    );
+    if(!fields.length) throw new Error(`请先在 API 设置中打开「${runningHubEntryLabel(entry, 'workflow')}」，拉取并保存工作流参数`);
+    const workflowJson = rhWorkflowJsonFromSources(cached?.workflowJson, entry?.workflowJson, entry?.raw?.workflowJson, entry?.raw?.prompt);
+    return {
+        engine:'runninghub',
+        rhConfigKey:runningHubEntryKey('workflow', workflowId),
+        rhPayment:'free',
+        rhInstanceType:'',
+        rhParams:{},
+        rhRandomActive:{},
+        rhFields:fields,
+        rhWorkflowJson:workflowJson,
+        rhOptionalImageMode:'prune-workflow'
+    };
+}
+function smartMinimaxAspectForRunningHub(value, field=null){
+    const text = String(value || '').trim();
+    const match = text.match(/\d+\s*:\s*\d+/);
+    const ratio = match ? match[0].replace(/\s+/g, '') : '16:9';
+    if(smartMinimaxRunningHubFullAspectField(field)) return smartMinimaxFullAspectLabel(ratio);
+    const defaultValue = rhDefaultValue(field);
+    if(defaultValue && new RegExp(`^${ratio.replace(':', '\\s*:\\s*')}(?:\\s|$)`).test(defaultValue.replace(/\s+/g, ' '))) return defaultValue;
+    const options = rhExtractFieldOptions(field) || [];
+    const option = options.find(item => String(item).replace(/\s+/g, '').startsWith(ratio));
+    return option || ratio;
+}
+function smartMinimaxRunRefs(node){
+    return smartMinimaxAllRefs(node).map(ref => ({...ref, kind:mediaKindForItem(ref)}));
+}
+function smartMinimaxRunSnapshot(node, extraSettings={}){
+    const seg = smartMinimaxSelectedSegment(node);
+    const refs = smartMinimaxRunRefs(node);
+    const engine = smartMinimaxEngine(node);
+    const duration = Math.max(0.5, Number(seg?.duration || node?.duration || 8) || 8);
+    const aspectRatio = seg?.aspectRatio || node?.aspectRatio || '16:9 (Widescreen)';
+    const megapixels = Number(seg?.megapixels || node?.megapixels || 0.4);
+    return {
+        nodeId:node?.id || '',
+        nodeType:'smart-minimax',
+        kind:'video',
+        prompt:smartMinimaxPrompt(node),
+        refs:refs.map(ref => ({url:ref.url || '', name:ref.name || 'media', kind:ref.kind || mediaKindForItem(ref)})).filter(ref => ref.url),
+        settings:{
+            engine:engine === 'runninghub' ? 'runninghub' : 'comfy',
+            comfyWorkflow:node?.workflow || 'MiniMax_H3.json',
+            comfyMode:'custom',
+            rhWorkflowId:node?.minimaxRunningHubWorkflowId || SMART_MINIMAX_RUNNINGHUB_WORKFLOW_ID,
+            rhWorkflowTitle:SMART_MINIMAX_RUNNINGHUB_WORKFLOW_TITLE,
+            rhTaskLabel:SMART_MINIMAX_RUNNINGHUB_WORKFLOW_TITLE,
+            rhMode:'workflow',
+            duration,
+            aspectRatio,
+            megapixels:Number.isFinite(megapixels) ? megapixels : 0.4,
+            refCount:refs.length,
+            ...extraSettings
+        }
+    };
+}
+function smartMinimaxLogError(error, engine='comfyui'){
+    const base = smartMinimaxReadableError(error, engine);
+    const details = error?.smartDetails || {};
+    const lines = [base];
+    if(details.taskId && !base.includes(details.taskId)) lines.push(`taskId: ${details.taskId}`);
+    if(details.code !== undefined && details.code !== null && details.code !== '') lines.push(`code: ${details.code}`);
+    if(details.stage) lines.push(`stage: ${details.stage}`);
+    if(details.workflowId) lines.push(`workflowId: ${details.workflowId}`);
+    if(details.webappId) lines.push(`webappId: ${details.webappId}`);
+    if(details.nodeInfoList) lines.push(`nodeInfoList: ${smartCompactJson(details.nodeInfoList, 1800)}`);
+    if(details.raw) lines.push(`raw: ${smartCompactJson(details.raw, 4200)}`);
+    return lines.filter(Boolean).join('\n');
+}
+async function runMinimaxRunningHub(node){
+    const seg = smartMinimaxSelectedSegment(node);
+    const runSettings = await smartMinimaxRunningHubSettings(node);
+    const fields = runSettings.rhFields || [];
+    const duration = Math.max(0.5, Number(seg?.duration || node.duration || 8) || 8);
+    const aspectField = fields.find(item => smartMinimaxRunningHubFieldMatches(item, [/aspect[_\s-]?ratio|\bratio\b|画面比例|比例/], ['115::aspect_ratio']));
+    const aspect = smartMinimaxAspectForRunningHub(seg?.aspectRatio || node.aspectRatio || '16:9', aspectField);
+    const prompt = smartMinimaxPrompt(node);
+    smartMinimaxSetRunningHubParam(runSettings, fields, [/prompt|positive|text|caption|description|关键词|提示词|正向/], ['138::value'], prompt);
+    smartMinimaxSetRunningHubParam(runSettings, fields, [/duration|seconds|时长|秒/], ['132::value'], duration);
+    smartMinimaxSetRunningHubParam(runSettings, fields, [/aspect[_\s-]?ratio|\bratio\b|画面比例|比例/], ['115::aspect_ratio'], aspect);
+    smartMinimaxSetRunningHubParam(runSettings, fields, [/megapixels?|百万像素/], ['115::megapixels'], Number(seg?.megapixels || node.megapixels || 0.4));
+    const refs = smartMinimaxRunRefs(node);
+    const urls = await runRunningHubGeneration(prompt, refs, runSettings);
+    if(!urls.length) throw new Error(tr('smart.errNoOutVideos'));
+    return {urls, kind:mediaKindForUrls(urls, 'video'), runSettings};
+}
+async function runMinimaxNode(nodeId){
+    const node = nodes.find(n => n.id === nodeId && n.type === 'smart-minimax');
+    if(!node || node.running) return;
+    savePromptDraftForCurrent();
+    node.runStartedAt = nowMs();
+    delete node.runFinishedAt;
+    delete node.runElapsedMs;
+    node.runTimerHidden = false;
+    node.running = true;
+    const startedAt = node.runStartedAt;
+    let runLog = smartMinimaxRunSnapshot(node);
+    render();
+    try {
+        let urls = [];
+        let resultKind = 'video';
+        if(smartMinimaxEngine(node) === 'runninghub'){
+            const rhResult = await runMinimaxRunningHub(node);
+            urls = rhResult.urls || [];
+            resultKind = rhResult.kind || 'video';
+            if(rhResult.runSettings) runLog = smartMinimaxRunSnapshot(node, {
+                rhWorkflowId:rhResult.runSettings.rhWorkflowId || runLog.settings.rhWorkflowId,
+                rhAppId:rhResult.runSettings.rhAppId || '',
+                rhTaskId:rhResult.runSettings.rhTaskId || '',
+                rhMode:rhResult.runSettings.rhMode || 'workflow'
+            });
+        } else {
+            const params = await smartMinimaxDynamicParams(node);
+            const result = await runQueuedSmartComfyGenerate({
+                prompt:smartMinimaxPrompt(node),
+                workflow_json:node.workflow || 'MiniMax_H3.json',
+                params,
+                type:'minimax-h3',
+                client_id:smartClientId
+            });
+            urls = resultMediaUrls(result);
+            resultKind = mediaKindForUrls(urls, result.videos?.length ? 'video' : 'video');
+        }
+        if(!urls.length) throw new Error(tr('smart.errComfyNoImages'));
+        const kind = resultKind;
+        const out = urls.map((item, i) => {
+            const url = typeof item === 'string' ? item : item?.url || '';
+            const itemKind = typeof item === 'object' && item.kind ? item.kind : kind;
+            const ext = itemKind === 'audio' ? 'mp3' : itemKind === 'image' ? 'png' : 'mp4';
+            return { ...(typeof item === 'object' ? item : {}), url, name:(typeof item === 'object' && item.name) || `minimax-${i + 1}.${ext}`, kind:itemKind };
+        }).filter(item => item.url);
+        const seg = smartMinimaxSelectedSegment(node);
+        out.forEach(item => smartMinimaxSetSegmentResult(node, seg, item));
+        addSmartGenerationLog({run:runLog, outputs:out, runMs:Math.max(0, nowMs() - Number(startedAt || nowMs()))});
+        selectedId = node.id;
+        selectedIds = [];
+        selectedImage = {nodeId:'', index:-1};
+        toast(`MiniMax segment ${Math.max(1, node.segments.findIndex(item => item.id === seg?.id) + 1)} done`);
+        scheduleSave();
+    } catch(e) {
+        const readable = smartMinimaxReadableError(e, smartMinimaxEngine(node));
+        const details = e?.smartDetails || {};
+        runLog = smartMinimaxRunSnapshot(node, {
+            rhTaskId:details.taskId || runLog.settings.rhTaskId || '',
+            rhWorkflowId:details.workflowId || runLog.settings.rhWorkflowId || '',
+            rhAppId:details.webappId || runLog.settings.rhAppId || '',
+            rhMode:details.webappId ? 'app' : (runLog.settings.rhMode || 'workflow')
+        });
+        addSmartGenerationLog({run:runLog, outputs:[], runMs:Math.max(0, nowMs() - Number(startedAt || nowMs())), error:smartMinimaxLogError(e, smartMinimaxEngine(node))});
+        toast(readable.slice(0, 320));
+    } finally {
+        node.runFinishedAt = nowMs();
+        node.runElapsedMs = Math.max(0, node.runFinishedAt - Number(node.runStartedAt || startedAt));
+        node.runTimerHidden = false;
+        node.running = false;
+        scheduleSave();
+        render();
+    }
+}
+async function exportMinimaxTimeline(node, options={}){
+    smartMinimaxEnsureSegment(node);
+    const sourceSegments = options.selectedOnly ? [smartMinimaxSelectedSegment(node)].filter(Boolean) : (node.segments || []);
+    const clips = sourceSegments.filter(seg => seg?.result?.url).map((seg, index) => ({
+        url:seg.result.url,
+        name:seg.result.name || `minimax-${index + 1}.mp4`,
+        start:Number(seg.trimIn || 0) || 0,
+        end:Number(seg.trimOut || seg.duration || 0) || Number(seg.duration || 0),
+        duration:Number(seg.duration || 0) || 0
+    })).filter(item => item.url);
+    if(!clips.length){
+        toast('No generated clips to export.');
+        return;
+    }
+    if(clips.length === 1 && clips[0].start <= 0 && (!clips[0].end || clips[0].end >= clips[0].duration)){
+        const only = (node.segments || []).find(seg => seg?.result?.url)?.result;
+        if(only?.url) downloadPreviewFile(only);
+        return;
+    }
+    try {
+        toast('Exporting timeline...');
+        const result = await fetch('/api/smart-canvas/minimax-export', {
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({clips, filename:`minimax-timeline-${Date.now()}.mp4`})
+        }).then(async r => { if(!r.ok) throw new Error(await smartResponseErrorMessage(r, 'Export failed')); return r.json(); });
+        if(result?.url) downloadPreviewFile({url:result.url, name:result.name || 'minimax-timeline.mp4', kind:'video'});
+    } catch(e) {
+        toast((e.message || 'Export failed').slice(0, 180));
+    }
+}
+
 function smartPendingTasks(node){
     if(!node || !Array.isArray(node.pendingTasks)) return [];
     return node.pendingTasks.filter(task => task && task.taskId);
@@ -12726,7 +17013,7 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
         if(data.status === 'succeeded'){
             task.failed = false;
             task.querying = false;
-            finalizeSmartPendingTask(node, task.taskId, data.images || [], task.kind || 'image');
+            finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(data.image_items?.length ? data.image_items : (data.images?.length ? data.images : data)), task.kind || 'image');
             render();
             scheduleSave();
             return;
@@ -12813,12 +17100,20 @@ function finalizeSmartPendingTask(node, taskId, images, kind='image'){
     node.pendingTasks = smartPendingTasks(node).filter(task => task.taskId !== taskId);
     node.pending = Math.max(0, Number(node.pending || 0) - 1);
     const ext = kind === 'video' ? 'mp4' : kind === 'audio' ? 'mp3' : kind === 'text' ? 'txt' : 'png';
-    const additions = (images || []).map((item, i) => {
+    const mediaItems = resultMediaUrls(images);
+    const existing = cleanHistoryImages(node.images || []);
+    const seen = new Set(existing.map(img => `${img.kind || ''}|${img.url || ''}`));
+    const additions = cleanHistoryImages((mediaItems || []).map((item, i) => {
         const url = typeof item === 'string' ? item : item?.url || '';
         const itemKind = (typeof item === 'object' && item.kind) || kind;
         return stripImageGenerationMeta(copyMediaSizeFields(item, {url, name:(typeof item === 'object' && item.name) || `output-${i + 1}.${ext}`, kind:itemKind, generatedResult:true}));
-    }).filter(item => item.url);
-    node.images = [...(node.images || []).map(img => stripImageGenerationMeta(img)), ...additions];
+    }).filter(item => item.url)).filter(item => {
+        const key = `${item.kind || ''}|${item.url || ''}`;
+        if(seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+    node.images = [...existing, ...additions];
     if(additions.length) node.outputKind = kind;
     if(!node.pending && smartPendingTasks(node).length === 0){
         delete node.pendingTasks;
@@ -12828,14 +17123,25 @@ function finalizeSmartPendingTask(node, taskId, images, kind='image'){
         node.runTimerHidden = false;
         node.running = false;
         node.title = node.images.length > 1 ? (kind === 'video' ? 'Videos' : kind === 'audio' ? 'Audios' : kind === 'text' ? 'Texts' : 'Group') : (kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : kind === 'text' ? 'Text' : 'Image');
-        node.scale = mediaNodeDefaultScale(node);
+        if(node.images.length > 1 && (!Number.isFinite(Number(node.scale)) || Number(node.scale) === MEDIA_NODE_DEFAULT_SCALE || Number(node.scale) === MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE)) node.scale = MEDIA_GROUP_DEFAULT_SCALE;
+        else node.scale = mediaNodeDefaultScale(node);
         delete node.w;
         delete node.h;
     }
 }
-async function resumeSmartPendingNode(node){
+async function resumeSmartPendingNode(node, logContext={}){
     const tasks = smartPendingTasks(node);
     if(!node || !tasks.length) return;
+    const logTaskFailure = (message, task) => {
+        if(!logContext?.run || !message) return;
+        const runMs = Math.max(0, nowMs() - Number(logContext.runLogStart || nowMs()));
+        addSmartGenerationLog({
+            run:logContext.run,
+            outputs:[],
+            runMs,
+            error:message
+        });
+    };
     node.pending = Math.max(tasks.length, Number(node.pending || 0) || tasks.length);
     node.running = false;
     render();
@@ -12844,7 +17150,7 @@ async function resumeSmartPendingNode(node){
         if(task.failed && task.recoverTaskId) return;
         try {
             const result = await pollSmartCanvasTask(task.taskId);
-            finalizeSmartPendingTask(node, task.taskId, result?.images || [], task.kind || 'image');
+            finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(result?.image_items?.length ? result.image_items : (result?.images?.length ? result.images : result)), task.kind || 'image');
             render();
             scheduleSave();
         } catch(e) {
@@ -12863,6 +17169,7 @@ async function resumeSmartPendingNode(node){
                 task.error = e.message || tr('smart.errRunFailed');
                 node.running = false;
                 node.pending = Math.max(1, smartPendingTasks(node).length);
+                logTaskFailure(task.error, task);
                 toast('任务未丢失，可稍后手动查询结果');
                 render();
                 scheduleSave();
@@ -12879,6 +17186,8 @@ async function resumeSmartPendingNode(node){
                 }
             }
             failures.push(e);
+            logTaskFailure(e.message || tr('smart.errRunFailed'), task);
+            if(e && typeof e === 'object') e.smartGenerationLogged = true;
             toast((e.message || tr('smart.errRunFailed')).slice(0, 160));
             render();
             scheduleSave();
@@ -12923,21 +17232,30 @@ function finishSelection(event){
 }
 function groupSelectedNodes(){
     const ids = selectedIds.length ? selectedIds.slice() : (selectedId ? [selectedId] : []);
-    const selected = ids.map(id => nodes.find(n => n.id === id)).filter(n => n && (n.images || []).length);
-    if(selected.length < 2){ toast(tr('smart.toastNeedGroup')); return; }
+    const selected = ids.map(id => nodes.find(n => n.id === id)).filter(n => n && !isSmartGroupNode(n));
+    if(selected.length < 1){ toast('请选择要放入分组的节点'); return; }
     pushUndo();
     const rects = selected.map(nodeRect);
-    const x = Math.min(...rects.map(r => r.x));
-    const y = Math.min(...rects.map(r => r.y));
-    const images = selected.flatMap(node => (node.images || []).map(img => applyNodeMetaToImage({...img}, node)));
-    const group = {id:uid('smart'), type:'smart-image', x, y, title:'Group', images, scale:MEDIA_GROUP_DEFAULT_SCALE, created_at:Date.now()};
-    nodes = nodes.filter(n => !ids.includes(n.id));
+    const minX = Math.min(...rects.map(r => r.x));
+    const minY = Math.min(...rects.map(r => r.y));
+    const maxX = Math.max(...rects.map(r => r.x + r.width));
+    const maxY = Math.max(...rects.map(r => r.y + r.height));
+    const group = {
+        id:uid('group'),
+        type:'smart-group',
+        x:Math.round(minX - 18),
+        y:Math.round(minY - 44),
+        w:Math.max(340, Math.round(maxX - minX + 36)),
+        h:Math.max(220, Math.round(maxY - minY + 72)),
+        title:'智能分组',
+        items:[],
+        images:[],
+        created_at:Date.now()
+    };
     nodes.push(group);
-    canvas.connections = (canvas.connections || []).map(conn => ({
-        ...conn,
-        from:ids.includes(conn.from) ? group.id : conn.from,
-        to:ids.includes(conn.to) ? group.id : conn.to
-    })).filter((conn, index, arr) => conn.from !== conn.to && arr.findIndex(c => c.from === conn.from && c.to === conn.to && (c.kind || 'flow') === (conn.kind || 'flow')) === index);
+    // 图片成员吸收进分组网格，提示词/循环作为成员节点；随后自动整理。
+    selected.forEach(node => addNodeToSmartGroup(group, node));
+    arrangeSmartGroupMembers(group, {skipUndo:true});
     selectedIds = [];
     selectedId = group.id;
     selectedImage = {nodeId:'', index:-1};
@@ -12946,7 +17264,45 @@ function groupSelectedNodes(){
 }
 function ungroupNode(groupId){
     const group = nodes.find(n => n.id === groupId);
-    if(!group || !Array.isArray(group.images) || group.images.length < 2) return false;
+    if(!group) return false;
+    // 释放智能分组：把收进卡片的图片重新拆成独立图片节点（平铺在分组原位置），提示词/循环成员原地保留，再删除分组容器。
+    if(isSmartGroupNode(group)){
+        pushUndo();
+        const memberIds = smartGroupMembers(group).map(m => m.id);
+        const groupImages = (group.images || []).filter(img => img?.url);
+        let created = [];
+        if(groupImages.length){
+            const layout = imageLayout(group.images || [], nodeScale(group), group);
+            const pad = 16, gap = 8;
+            const cell = Math.max(28, Math.round(layout.thumb || 96));
+            const cols = Math.max(1, layout.cols || 1);
+            created = groupImages.map((img, index) => {
+                const col = index % cols;
+                const row = Math.floor(index / cols);
+                const size = thumbDisplaySize(img, cell);
+                const x = Math.round(Number(group.x || 0) + pad + col * (cell + gap) + Math.max(0, (cell - size.width) / 2));
+                const y = Math.round(Number(group.y || 0) + pad + row * (cell + gap) + Math.max(0, (cell - size.height) / 2));
+                const node = {id:uid('smart'), type:'smart-image', x, y, w:size.width, h:size.height, title:'Image', images:[stripImageGenerationMeta({...img})], scale:MEDIA_NODE_DEFAULT_SCALE, created_at:Date.now()};
+                inheritNodeMetaFromImage(node);
+                clearDetachedRunInputRefs(node);
+                return node;
+            });
+        }
+        nodes = nodes.filter(n => n.id !== groupId);
+        nodes.push(...created);
+        if(canvas) canvas.connections = (canvas.connections || []).filter(c => c.from !== groupId && c.to !== groupId);
+        nodes.forEach(node => {
+            if(Array.isArray(node.inputNodeIds)) node.inputNodeIds = node.inputNodeIds.filter(id => id !== groupId);
+            if(isSmartGroupNode(node) && Array.isArray(node.items)) node.items = node.items.filter(id => id !== groupId);
+        });
+        selectedIds = [...created.map(n => n.id), ...memberIds].filter(id => nodes.some(n => n.id === id));
+        selectedId = selectedIds.length === 1 ? selectedIds[0] : '';
+        selectedImage = {nodeId:'', index:-1};
+        render();
+        scheduleSave();
+        return true;
+    }
+    if(!Array.isArray(group.images) || group.images.length < 2) return false;
     pushUndo();
     const layout = imageLayout(group.images || [], nodeScale(group), group);
     const pad = 16;
@@ -13016,14 +17372,53 @@ function mergeImageNodesIntoGroup(sourceId, targetId){
     selectedImage = {nodeId:'', index:-1};
     return true;
 }
+function smartGroupTargetForDraggedNode(draggedNode){
+    // 允许把一个分组拖进另一个分组（拖来的分组的成员会作为输入并入目标分组）。自身/被拖分组及其成员已在 excluded 中排除。
+    if(!draggedNode) return null;
+    const r = nodeRect(draggedNode);
+    const excluded = new Set([draggedNode.id, ...(dragState?.groupIds || [])]);
+    const cx = r.x + r.width / 2;
+    const cy = r.y + r.height / 2;
+    const groups = nodes
+        .filter(node => isSmartGroupNode(node) && !excluded.has(node.id))
+        .map(group => ({group, rect:nodeRect(group)}))
+        .filter(item => cx >= item.rect.x && cx <= item.rect.x + item.rect.width && cy >= item.rect.y && cy <= item.rect.y + item.rect.height);
+    if(!groups.length) return null;
+    groups.sort((a, b) => (nodes.indexOf(b.group) - nodes.indexOf(a.group)));
+    return groups[0].group;
+}
+function addDraggedNodeToSmartGroup(draggedNode, group){
+    return addDraggedNodesToSmartGroup(draggedNode ? [draggedNode] : [], group);
+}
+// 把一个或多个被拖动的节点批量加入目标分组（支持多选拖入）。入组后只整理一次并选中目标分组。
+function addDraggedNodesToSmartGroup(draggedNodes, group){
+    if(!group || !isSmartGroupNode(group)) return false;
+    const list = (draggedNodes || []).filter(n => n && n.id !== group.id);
+    if(!list.length) return false;
+    let added = false;
+    list.forEach(n => {
+        if(addNodeToSmartGroup(group, n)) added = true;
+    });
+    if(!added) return false;
+    // 提示词/循环成员入组后自动整理成网格（图片已收进卡片网格，自动平铺）。
+    arrangeSmartGroupMembers(group, {skipUndo:true});
+    selectedIds = [];
+    // 图片被吸收进分组（原节点已删除），统一选中目标分组；仅当单个提示词/循环节点拖入时保持选中它。
+    const survivingSingle = list.length === 1 && nodes.some(n => n.id === list[0].id) ? list[0].id : '';
+    selectedId = survivingSingle || group.id;
+    selectedImage = {nodeId:'', index:-1};
+    return true;
+}
 function closeCreateMenu(){
     createMenu?.classList.remove('open');
+    createMenuGroupId = '';
 }
-function openCreateMenu(event){
+function openCreateMenu(event, options={}){
     if(!createMenu) return;
     createMenuPoint = screenToWorld(event);
-    const w = 420;
-    const h = 286;
+    createMenuGroupId = options.groupId || '';
+    const w = 500;
+    const h = 222;
     const left = Math.max(14, Math.min(window.innerWidth - w - 14, event.clientX + 8));
     const top = Math.max(14, Math.min(window.innerHeight - h - 14, event.clientY + 8));
     createMenu.style.left = `${left}px`;
@@ -13031,12 +17426,29 @@ function openCreateMenu(event){
     createMenu.classList.add('open');
     refreshIcons();
 }
+function addCreatedNodeToMenuGroup(node){
+    const group = createMenuGroupId ? nodes.find(n => n.id === createMenuGroupId) : null;
+    if(addNodeToSmartGroup(group, node)){
+        // 通过分组小菜单新建的节点入组后自动整理（节点创建已压过 undo，这里不再重复）。
+        arrangeSmartGroupMembers(group, {skipUndo:true});
+        render();
+        scheduleSave();
+    }
+}
 function createNodeFromMenu(type){
     const p = createMenuPoint || viewportCenter();
+    const groupId = createMenuGroupId;
     closeCreateMenu();
-    if(type === 'prompt') return createPromptNode(p.x - 158, p.y - 97);
-    if(type === 'loop') return createLoopNode(p.x - 135, p.y - 95);
-    return createImageNodeAt(p);
+    if(type === 'group') return createSmartGroupNode(p.x - 170, p.y - 110);
+    let created = null;
+    if(type === 'prompt') created = createPromptNode(p.x - 158, p.y - 97);
+    else if(type === 'loop') created = createLoopNode(p.x - 135, p.y - 95);
+    else if(type === 'minimax') created = createMinimaxNode(p.x - 520, p.y - 320);
+    else created = createImageNodeAt(p);
+    createMenuGroupId = groupId;
+    addCreatedNodeToMenuGroup(created);
+    createMenuGroupId = '';
+    return created;
 }
 shell.addEventListener('mousedown', e => {
     if(!zoomPreviewState) return;
@@ -13059,6 +17471,15 @@ shell.onmousedown = e => {
     if(zoomPreviewState && e.button === 0 && !e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap')) return;
     if(e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.create-menu,.smart-minimap')) return;
     closeCreateMenu();
+    if(e.button === 0 && e.shiftKey){
+        e.preventDefault();
+        didPan = false;
+        connectionEraseState = {started:false, count:0, indices:new Set(), lastX:e.clientX, lastY:e.clientY, trail:[]};
+        shell.classList.add('connection-erasing');
+        updateConnectionEraseTrail(e);
+        eraseConnectionsAtPoint(e);
+        return;
+    }
     if(e.button === 0 && isRKeyDown){
         e.preventDefault();
         didPan = false;
@@ -13085,6 +17506,20 @@ shell.oncontextmenu = e => {
         e.stopPropagation();
         return;
     }
+    if(didPan || e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap')) return;
+    if(document.getElementById('imageEditModal')?.classList.contains('open')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const groupEl = e.target.closest('.image-node.smart-group-node');
+    if(groupEl?.dataset?.id){
+        selectedId = groupEl.dataset.id;
+        selectedIds = [];
+        selectedImage = {nodeId:'', index:-1};
+        openCreateMenu(e, {groupId:groupEl.dataset.id});
+        return;
+    }
+    if(e.target.closest('.image-node')) return;
+    openCreateMenu(e);
 };
 shell.ondblclick = e => {
     if(didPan || e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu')) return;
@@ -13102,16 +17537,29 @@ shell.onclick = e => {
 };
 minimap?.addEventListener('mousedown', e => {
     if(e.button !== 0) return;
+    if(e.target.closest?.('#smartArrangeBtn')) return;
     e.preventDefault();
     e.stopPropagation();
     smartMinimapDrag = true;
     centerViewportOnWorldPoint(minimapEventToWorld(e));
+});
+smartArrangeBtn?.addEventListener('mousedown', e => e.stopPropagation());
+smartArrangeBtn?.addEventListener('click', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    arrangeSelectedSmartNodes();
 });
 window.onmousemove = e => {
     lastMouseWorld = screenToWorld(e);
     if(smartMinimapDrag){
         e.preventDefault();
         centerViewportOnWorldPoint(minimapEventToWorld(e));
+        return;
+    }
+    if(connectionEraseState){
+        e.preventDefault();
+        updateConnectionEraseTrail(e);
+        eraseConnectionsAlongPointer(e);
         return;
     }
     if(portDragState){
@@ -13196,8 +17644,7 @@ window.onmousemove = e => {
         } else if(String(cropDrag.mode || '').startsWith('outpaint-')){
             resizeOutpaintFromDrag(dx, dy);
         } else {
-            cropState.w = cropDrag.start.w + dx;
-            cropState.h = cropDrag.start.h + dy;
+            resizeCropFromDrag(dx, dy);
         }
         clampCrop();
         renderCropBox();
@@ -13208,8 +17655,64 @@ window.onmousemove = e => {
         if(!node) return;
         const dx = (e.clientX - resizeState.startX) / viewport.scale;
         const dy = (e.clientY - resizeState.startY) / viewport.scale;
-        const minW = node.type === 'smart-prompt' ? 260 : node.type === 'smart-loop' ? 252 : 48;
-        const minH = node.type === 'smart-prompt' ? 170 : node.type === 'smart-loop' ? 132 : 48;
+        const minW = node.type === 'smart-prompt' ? 260 : node.type === 'smart-loop' ? 252 : node.type === 'smart-group' ? SMART_GROUP_MIN_WIDTH : 48;
+        const minH = node.type === 'smart-prompt' ? 170 : node.type === 'smart-loop' ? 132 : node.type === 'smart-group' ? SMART_GROUP_MIN_HEIGHT : 48;
+        if(node.type === 'smart-group' && smartGroupImageRefs(node).some(ref => ref.item?.url)){
+            // 图片分组：和普通节点一样直接改 w/h，缩略图网格按新尺寸实时重排。不要走下面的“成员缩放”那套，
+            // 否则拖动过程里会按成员包围盒/缩放比例收缩，松手才回到拖动宽度（用户反馈的“变宽时先缩小”）。
+            node.w = Math.max(minW, Math.round(resizeState.startW + dx));
+            node.h = Math.max(minH, Math.round(resizeState.startH + dy));
+            if(smartGroupCompactMembers(node).length) arrangeSmartGroupMembers(node, {skipUndo:true, syncDom:true});
+            updateNodeElementDuringResize(node);
+            return;
+        }
+        if(node.type === 'smart-group'){
+            // 分组当“画布中的画布”：拖手柄按宽度方向算出统一缩放比例，组内所有成员（图片+提示词）按相对手势
+            // 起点的快照整体缩放+重排，然后把分组框自动收紧到成员的包围盒——盒子始终贴合内容，右侧不会留空白。
+            const startZoom = resizeState.startZoom || 1;
+            // 目标框宽 = 手柄拖出的框宽；缩放映射以“贴合内容的框宽”为基准，保证两个阶段都线性跟随手柄、衔接连续。
+            const targetW = resizeState.startW + dx;
+            const fitBase = resizeState.contentFitW || resizeState.startW || 1;
+            const desiredZoom = startZoom * (targetW / fitBase);
+            // 成员缩放上限 SMART_GROUP_MAX_MEMBER_ZOOM（默认 1=原始尺寸）：到上限就不再放大成员，改为让分组框继续扩大。
+            const effectiveZoom = Math.max(0.2, Math.min(SMART_GROUP_MAX_MEMBER_ZOOM, desiredZoom));
+            const memberRatio = effectiveZoom / startZoom;
+            const capped = desiredZoom > SMART_GROUP_MAX_MEMBER_ZOOM;
+            node._memberZoom = effectiveZoom;
+            const gx = Number(node.x) || 0, gy = Number(node.y) || 0;
+            const SMART_GROUP_PAD = 16;
+            let maxRight = gx, maxBottom = gy, hasMember = false;
+            (resizeState.members || []).forEach(snap => {
+                const member = nodes.find(n => n.id === snap.id);
+                if(!member) return;
+                hasMember = true;
+                member.x = gx + (snap.sx - gx) * memberRatio;
+                member.y = gy + (snap.sy - gy) * memberRatio;
+                member.w = Math.max(40, Math.round(snap.sw * memberRatio));
+                member.h = Math.max(40, Math.round(snap.sh * memberRatio));
+                if(snap.isImage) member.scale = 1;
+                maxRight = Math.max(maxRight, member.x + member.w);
+                maxBottom = Math.max(maxBottom, member.y + member.h);
+                const memberEl = world.querySelector(`.image-node[data-id="${CSS.escape(member.id)}"]`);
+                if(memberEl){
+                    memberEl.style.left = `${member.x}px`;
+                    memberEl.style.top = `${member.y}px`;
+                }
+                updateNodeElementDuringResize(member);
+            });
+            if(capped || !hasMember){
+                // 成员已到上限（或空分组）：分组框随手柄继续扩大，成员不再放大。
+                node.w = Math.max(minW, Math.round(resizeState.startW + dx));
+                node.h = Math.max(minH, Math.round(resizeState.startH + dy));
+            } else {
+                // 未到上限：分组框收紧到成员包围盒，贴合内容无空白。
+                node.w = Math.max(minW, Math.round(maxRight - gx + SMART_GROUP_PAD));
+                node.h = Math.max(minH, Math.round(maxBottom - gy + SMART_GROUP_PAD));
+            }
+            node.scale = 1;
+            updateNodeElementDuringResize(node);
+            return;
+        }
         node.w = Math.max(minW, Math.round(resizeState.startW + dx));
         node.h = Math.max(minH, Math.round(resizeState.startH + dy));
         node.scale = 1;
@@ -13231,19 +17734,36 @@ window.onmousemove = e => {
         if(ta) ta.style.height = `${promptLlmInstructionHeight(node)}px`;
         return;
     }
+    if(promptSplitResizeState){
+        const node = nodes.find(n => n.id === promptSplitResizeState.id);
+        if(!node) return;
+        const dy = (e.clientY - promptSplitResizeState.startY) / viewport.scale;
+        const newPreviewH = Math.max(PROMPT_SPLIT_PREVIEW_MIN_H, Math.min(PROMPT_SPLIT_PREVIEW_MAX_H, Math.round(promptSplitResizeState.startH + dy)));
+        node.promptSplitPreviewHeight = newPreviewH;
+        node.h = Math.max(promptNodeMinHeight(node), Math.round(promptSplitResizeState.startNodeH + (newPreviewH - promptSplitResizeState.startH)));
+        node.w = Math.max(Number(node.w) || 0, 316);
+        node.scale = 1;
+        updateNodeElementDuringResize(node);
+        const list = world.querySelector(`.image-node[data-id="${CSS.escape(node.id)}"] .prompt-node-segments`);
+        if(list) list.style.height = `${promptNodeSplitPreviewHeight(node)}px`;
+        return;
+    }
     if(thumbDragState){
         const dx = e.clientX - thumbDragState.startX;
         const dy = e.clientY - thumbDragState.startY;
         const source = nodes.find(n => n.id === thumbDragState.nodeId);
         if(!thumbDragState.detached && Math.abs(dx) + Math.abs(dy) > 6){
-            if(source && (source.images || []).length > 1){
+            const canDetachThumb = source && (isSmartGroupNode(source) ? (source.images || []).length >= 1 : (source.images || []).length > 1);
+            if(canDetachThumb){
                 const img = source.images[thumbDragState.imgIndex];
                 if(img){
                     commitPendingUndo();
                     undoSuppressed = true;
                     applyNodeMetaToImage(img, source);
                     source.images.splice(thumbDragState.imgIndex, 1);
-                    if(source.images.length <= 1){
+                    if(isSmartGroupNode(source)){
+                        arrangeSmartGroupMembers(source, {skipUndo:true, syncDom:true});
+                    } else if(source.images.length <= 1){
                         source.title = 'Image';
                         delete source.w; delete source.h;
                         inheritNodeMetaFromImage(source);
@@ -13293,11 +17813,12 @@ window.onmousemove = e => {
         setAssetDragOver(false);
     }
     const draggedRect = nodeRect(node);
-    const target = (dragState.ctrlGroup || ['smart-image','smart-prompt','smart-loop'].includes(node.type))
+    const rawTarget = dragState.ctrlGroup
         ? (['smart-prompt','smart-loop'].includes(node.type)
             ? dragConnectTargetFor(node, screenToWorld(e))
             : rectOverlapNode(node.id, draggedRect.x, draggedRect.y, draggedRect.width, draggedRect.height, dragState.groupIds))
         : null;
+    const target = isSmartGroupNode(rawTarget) ? null : rawTarget;
     setDropHighlight(target?.id || '');
     moveNodeElementsDuringDrag();
     updateLoopInsertPreview();
@@ -13306,6 +17827,14 @@ window.onmousemove = e => {
 window.onmouseup = e => {
     document.body.classList.remove('smart-node-drag');
     document.body.classList.remove('smart-node-resize');
+    if(connectionEraseState){
+        const changed = finishConnectionErase();
+        connectionEraseState = null;
+        shell.classList.remove('connection-erasing');
+        clearConnectionEraseTrail();
+        if(changed) scheduleSave();
+        return;
+    }
     if(portDragState){
         const drag = portDragState;
         portDragState = null;
@@ -13350,6 +17879,15 @@ window.onmouseup = e => {
         render();
         scheduleSave();
     }
+    if(promptSplitResizeState){
+        const node = nodes.find(n => n.id === promptSplitResizeState.id);
+        const changed = node && promptNodeSplitPreviewHeight(node) !== promptSplitResizeState.startH;
+        document.body.classList.remove('smart-node-resize', 'smart-prompt-split-resize');
+        if(changed) commitPendingUndo(); else discardPendingUndo();
+        promptSplitResizeState = null;
+        render();
+        scheduleSave();
+    }
     if(thumbDragState){
         if(!thumbDragState.detached) discardPendingUndo();
         thumbDragState = null;
@@ -13384,7 +17922,7 @@ window.onmouseup = e => {
             scheduleSave();
             return;
         }
-        const autoTarget = draggedNode ? dragConnectTargetFor(draggedNode, screenToWorld(e)) : null;
+        const autoTarget = draggedNode && dragState.ctrlGroup ? dragConnectTargetFor(draggedNode, screenToWorld(e)) : null;
         const insertHit = draggedNode?.type === 'smart-loop' && dragState.ctrlGroup && (dragState.group || []).length <= 1
             ? insertionConnectionForNode(draggedNode)
             : null;
@@ -13392,6 +17930,10 @@ window.onmouseup = e => {
         const groupTarget = draggedNode && (draggedNode.images || []).length && (dragState.group || []).length <= 1 && draggedRect
             ? rectOverlapNode(draggedNode.id, draggedRect.x, draggedRect.y, draggedRect.width, draggedRect.height, dragState.groupIds)
             : null;
+        // 拖入分组：单个节点、多选（批量拖入）或整个分组（其成员会并入目标分组）都允许并入主分组下的目标分组。
+        // 目标分组由主拖动节点的中心命中决定；smartGroupTargetForDraggedNode 已排除正在被拖动的节点/分组。
+        const draggedNodes = (dragState.group || []).map(item => nodes.find(n => n.id === item.id)).filter(Boolean);
+        const smartGroupTarget = draggedNode ? smartGroupTargetForDraggedNode(draggedNode) : null;
         if(
             insertHit &&
             insertLoopNodeIntoConnection(draggedNode, insertHit)
@@ -13399,7 +17941,14 @@ window.onmouseup = e => {
             stateChanged = true;
             render();
         } else if(
+            smartGroupTarget &&
+            addDraggedNodesToSmartGroup(draggedNodes.length ? draggedNodes : [draggedNode], smartGroupTarget)
+        ){
+            stateChanged = true;
+            render();
+        } else if(
             groupTarget &&
+            dragState.ctrlGroup &&
             (groupTarget.images || []).length > 1 &&
             mergeImageNodesIntoGroup(draggedNode.id, groupTarget.id)
         ){
@@ -13408,7 +17957,7 @@ window.onmouseup = e => {
         } else if(
             draggedNode &&
             autoTarget &&
-            !dragState.ctrlGroup &&
+            dragState.ctrlGroup &&
             (dragState.group || []).length <= 1 &&
             canAutoConnectDraggedNode(draggedNode, autoTarget) &&
             connectInputNode(draggedNode.id, autoTarget.id)
@@ -13417,14 +17966,15 @@ window.onmouseup = e => {
             restoreDraggedNodePosition();
             if(selectedId === draggedNode.id) selectedId = '';
             render();
-        } else if(draggedNode && (draggedNode.images || []).length && (dragState.ctrlGroup || (dragState.group || []).length <= 1)){
+        } else if(draggedNode && (draggedNode.images || []).length && (dragState.group || []).length <= 1){
             const r = nodeRect(draggedNode);
             const target = rectOverlapNode(draggedNode.id, r.x, r.y, r.width, r.height, dragState.groupIds);
-            if(target && (target.images || []).length && (dragState.ctrlGroup || (target.images || []).length > 1)){
-                stateChanged = true;
-                mergeImageNodesIntoGroup(draggedNode.id, target.id);
-                render();
-            } else if(target && !dragState.ctrlGroup && (dragState.group || []).length <= 1){
+            if(target && isSmartGroupNode(target)){
+                if((dragState.group || []).some(item => {
+                    const n = nodes.find(x => x.id === item.id);
+                    return n && (Math.abs((Number(n.x) || 0) - item.ox) > 1 || Math.abs((Number(n.y) || 0) - item.oy) > 1);
+                })) stateChanged = true;
+            } else if(target && dragState.ctrlGroup && !isSmartGroupNode(target) && canAutoConnectDraggedNode(draggedNode, target)){
                 stateChanged = true;
                 connectInputNode(draggedNode.id, target.id);
                 if(!dragState.thumbDetached) restoreDraggedNodePosition();
@@ -13443,6 +17993,11 @@ window.onmouseup = e => {
             stateChanged = true;
         }
         if(dragState.thumbDetached) stateChanged = true;
+        // 拖出（没落到任何分组上）：普通节点退出所在分组；子分组退出时把它并入过的成员从主分组里撤掉。
+        if(draggedNode && !smartGroupTarget && pruneSmartGroupMembershipsForNode(draggedNode)){
+            stateChanged = true;
+            render();
+        }
         if(stateChanged) commitPendingUndo();
         else discardPendingUndo();
         if(stateChanged || dragState.thumbDetached) suppressNodeClickUntil = Date.now() + 180;
@@ -13450,11 +18005,11 @@ window.onmouseup = e => {
         loopInsertPreview = null;
         dragState = null;
         scheduleSave();
-        refreshConnectionLayer();
+        scheduleConnectionLayerRefresh();
     }
 };
 shell.addEventListener('wheel', e => {
-    if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,[data-thumb-scroll]')) return;
+    if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.prompt-node-segments,.prompt-node-text,.prompt-node-llm,.smart-group-list,.minimax-library-list,.minimax-ref-track,[data-thumb-scroll]')) return;
     e.preventDefault();
     const rect = shell.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -13468,6 +18023,22 @@ shell.addEventListener('wheel', e => {
     scheduleSave();
 }, {passive:false});
 shell.ondragover = e => setSmartDropCopyEffect(e, true);
+document.addEventListener('dragover', e => {
+    const ctx = globalMinimaxDropContext(e);
+    if(!ctx || !smartMinimaxDropAccepted(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation?.();
+    e.dataTransfer.dropEffect = smartDropDataTypes(e.dataTransfer).includes('application/x-minimax-ref') && !e.altKey ? 'move' : 'copy';
+}, true);
+document.addEventListener('drop', e => {
+    const ctx = globalMinimaxDropContext(e);
+    if(!ctx || !smartMinimaxDropAccepted(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation?.();
+    handleMinimaxTimelineDrop(ctx.el, ctx.node, e, ctx.zone);
+}, true);
 shell.ondrop = async e => {
     e.preventDefault();
     if(e.target.closest('.image-node')) return;
@@ -13488,15 +18059,15 @@ shell.ondrop = async e => {
     await handleSmartImageDropPayload(payload, '', {point:p, forceNew:true});
 };
 window.addEventListener('paste', e => {
-    // 素材库管理页「复制到画布」过来的素材：Ctrl+V 批量粘贴成图片节点
-    if(!isEditableTarget(e.target) && pasteAssetsFromInbox()){
-        e.preventDefault();
-        return;
-    }
     const files = [...(e.clipboardData?.files || [])].filter(isSupportedUploadFile);
     if(files.length){
         lastImagePasteAt = Date.now();
         handleFiles(files, selectedId);
+        return;
+    }
+    // 素材库管理页「复制到画布」过来的素材：Ctrl+V 批量粘贴成图片节点
+    if(!isEditableTarget(e.target) && pasteAssetsFromInbox()){
+        e.preventDefault();
         return;
     }
     if(nodeClipboard?.nodes?.length && !isEditableTarget(e.target)){
@@ -13506,6 +18077,18 @@ window.addEventListener('paste', e => {
 });
 window.addEventListener('keydown', e => {
     const key = String(e.key || '').toLowerCase();
+    if((e.code === 'Space' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableTarget(e.target)){
+        const active = selectedNode();
+        if(active?.type === 'smart-minimax'){
+            const nodeEl = [...(world?.querySelectorAll?.('.image-node') || [])].find(item => item.dataset.id === active.id);
+            const playBtn = nodeEl?.querySelector?.('[data-minimax-play-timeline]');
+            if(playBtn){
+                e.preventDefault();
+                playBtn.click();
+                return;
+            }
+        }
+    }
     if(key === 'r' && !isEditableTarget(e.target)) isRKeyDown = true;
     if(imageEditModal.classList.contains('open') && imageEditMode === 'preview' && !isEditableTarget(e.target)){
         if(e.key === 'ArrowLeft' || e.key === 'ArrowRight'){
@@ -13535,11 +18118,6 @@ window.addEventListener('keydown', e => {
         if(selectionText) return;
         e.preventDefault();
         copySelectedNodes();
-        return;
-    }
-    // 素材队列优先于系统剪贴板，避免微信截图等外部图片抢先粘贴。
-    if((e.ctrlKey || e.metaKey) && key === 'v' && !isEditableTarget(e.target) && pasteAssetsFromInbox()){
-        e.preventDefault();
         return;
     }
     if((e.ctrlKey || e.metaKey) && key === 'v' && !isEditableTarget(e.target) && nodeClipboard?.nodes?.length){
@@ -13718,6 +18296,9 @@ assetPanel?.addEventListener('mousedown', e => e.stopPropagation());
 assetPanel?.addEventListener('click', e => e.stopPropagation());
 assetPanel?.addEventListener('wheel', e => {
     e.stopPropagation();
+    // 滚动时取消待显示的悬浮预览并隐藏，避免滚动中加载大图卡顿。
+    clearTimeout(assetHoverTimer);
+    hideAssetHoverPreview();
     const scroller = e.target.closest?.('.asset-grid') || assetGrid;
     if(!scroller || getComputedStyle(scroller).display === 'none') return;
     const canScroll = scroller.scrollHeight > scroller.clientHeight || scroller.scrollWidth > scroller.clientWidth;
@@ -14004,7 +18585,9 @@ createMenu?.addEventListener('click', event => {
 composer.addEventListener('pointerdown', event => event.stopPropagation());
 composer.addEventListener('mousedown', event => event.stopPropagation());
 composer.addEventListener('click', event => {
-    if(!event.target.closest('.smart-control')) closeAllSmartPopovers();
+    // 点「生成」按钮不要收起已展开的参数栏:否则每生成一次参数栏就被收起,需重新点开。
+    // 参数控件(.smart-control)内部点击本就不关;运行按钮也排除,让参数栏熬过生成与重渲染。
+    if(!event.target.closest('.smart-control') && !event.target.closest('#runBtn') && !event.target.closest('#cascadeRunBtn')) closeAllSmartPopovers();
     event.stopPropagation();
 });
 promptInput.addEventListener('input', maybeOpenMentionPicker);
@@ -14065,15 +18648,47 @@ promptInput.addEventListener('mouseout', event => {
 mentionPicker.addEventListener('mousedown', event => event.stopPropagation());
 document.addEventListener('click', event => {
     if(!event.target.closest('.smart-control')) closeAllSmartPopovers();
-    if(!event.target.closest('.mention-picker') && !event.target.closest('#promptInput')) closeMentionPicker();
+    if(!event.target.closest('.mention-picker') && !event.target.closest('#promptInput') && !event.target.closest('[data-input-add-reference]')) closeMentionPicker();
     if(!event.target.closest('.prompt-preset-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('.prompt-preset-save')) closePromptPresetPanel();
     if(!event.target.closest('.prompt-template-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('#composerTemplateBtn')) closePromptTemplatePanel();
 });
 document.addEventListener('keydown', event => {
-    if(event.key === 'Escape') { closeAllSmartPopovers(); closeCreateMenu(); closeSmartCanvasLog(); closeSmartCanvasShortcuts(); closePromptPresetPanel(); closePromptTemplatePanel(); }
+    if(event.key === 'Escape') { closeSmartLogLightbox(); closeAllSmartPopovers(); closeCreateMenu(); closeSmartCanvasLog(); closeSmartCanvasShortcuts(); closePromptPresetPanel(); closePromptTemplatePanel(); }
 });
-document.getElementById('cropBox').addEventListener('mousedown', event => beginCropDrag(event, 'move'));
-document.getElementById('cropHandle').addEventListener('mousedown', event => beginCropDrag(event, 'resize'));
+function cropDragModeFromPointer(event){
+    const explicit = event.target.closest?.('[data-crop-handle]')?.dataset?.cropHandle;
+    if(explicit) return `crop-${explicit}`;
+    if(imageEditMode !== 'crop') return 'move';
+    const box = document.getElementById('cropBox');
+    const rect = box?.getBoundingClientRect?.();
+    if(!rect) return 'move';
+    const slop = 16;
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const nearL = x <= slop;
+    const nearR = rect.width - x <= slop;
+    const nearT = y <= slop;
+    const nearB = rect.height - y <= slop;
+    if(nearT && nearL) return 'crop-nw';
+    if(nearT && nearR) return 'crop-ne';
+    if(nearB && nearL) return 'crop-sw';
+    if(nearB && nearR) return 'crop-se';
+    if(nearT) return 'crop-n';
+    if(nearR) return 'crop-e';
+    if(nearB) return 'crop-s';
+    if(nearL) return 'crop-w';
+    return 'move';
+}
+document.getElementById('cropBox').addEventListener('mousedown', event => beginCropDrag(event, cropDragModeFromPointer(event)));
+document.querySelectorAll('[data-crop-handle]').forEach(handle => {
+    handle.addEventListener('mousedown', event => beginCropDrag(event, `crop-${handle.dataset.cropHandle || 'se'}`));
+});
+document.querySelectorAll('[data-crop-ratio]').forEach(btn => {
+    btn.addEventListener('click', event => {
+        event.stopPropagation();
+        setCropAspectPreset(btn.dataset.cropRatio || 'free');
+    });
+});
 document.getElementById('outpaintFrame').addEventListener('mousedown', event => {
     if(event.target.closest('[data-outpaint-handle]')) return;
     beginCropDrag(event, 'image');
@@ -14213,6 +18828,9 @@ document.getElementById('editTextCanvas')?.addEventListener('dblclick', event =>
         syncGridGapValue();
         refreshGridSplitPreview();
     });
+});
+['imageResizeScaleRange','imageResizeScaleInput'].forEach(id => {
+    document.getElementById(id)?.addEventListener('input', event => setImageResizeScale(event.target.value));
 });
 document.querySelectorAll('[data-panorama-ratio]').forEach(btn => {
     btn.addEventListener('click', event => {

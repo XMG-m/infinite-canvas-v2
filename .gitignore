@@ -30,3 +30,26 @@ get-pip.py
 
 # License
 LICENSE
+
+# 大型二进制 vendor 文件（用户安装时自动下载）
+CLI/windows/openai/vendor/*.tgz
+CLI/windows/openai/vendor/*.tar.gz
+CLI/windows/openai/vendor/*.zip
+
+# .env（用户本地配置，不要入仓）
+*.env
+.env
+API/.env
+**/.env
+
+# 用户备份废目录
+static/js/i18n(1)/
+static/css/smart-canvas.css.broken-before-stable-20260804-171031
+static/css/smart-canvas.css.mojibake-backup
+static/css/smart-canvas.css.stable-before-minimax-20260804-codex
+static/js/smart-canvas.js.broken-before-stable-20260804-171031
+static/js/smart-canvas.js.mojibake-backup
+static/js/smart-canvas.js.stable-before-minimax-20260804-codex
+
+# 备份
+main.py.bak

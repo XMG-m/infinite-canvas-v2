@@ -9,6 +9,7 @@ tools/
 *.md
 !README.md
 !README_DOCKER.md
+!README_PACKAGE.md
 *.txt
 !requirements.txt
 LICENSE
@@ -25,5 +26,16 @@ LICENSE
 .sh
 get-pip.py
 
+# Large vendor binaries
+CLI/windows/openai/vendor/*.tgz
+CLI/windows/openai/vendor/*.tar.gz
+
+# .env (user secrets)
+.env
+**/.env
+
 # Images not needed
 赞赏.png
+
+# Workflow JSONs (optional, user can copy later)
+# workflows/

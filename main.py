@@ -15,6 +15,7 @@ import subprocess
 import time
 import traceback
 import shutil
+import glob
 import asyncio
 import logging
 import requests
@@ -244,6 +245,56 @@ CANVAS_TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 LOCAL_IMAGE_IMPORT_MAX_BYTES = int(os.getenv("LOCAL_IMAGE_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
 LOCAL_IMAGE_IMPORT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RUNNINGHUB_THUMBNAIL_EXTS = (".jpg",)
+STORAGE_SETTINGS_FILE = os.path.join(DATA_DIR, "storage_settings.json")
+DEFAULT_STORAGE_DIRS = {
+    "upload": OUTPUT_INPUT_DIR,
+    "generated": OUTPUT_OUTPUT_DIR,
+    "local": LOCAL_UPLOAD_DIR,
+}
+
+def _storage_abs_path(value, fallback):
+    text = str(value or "").strip()
+    if not text:
+        return os.path.abspath(fallback)
+    text = os.path.expanduser(os.path.expandvars(text))
+    if not os.path.isabs(text):
+        text = os.path.join(BASE_DIR, text)
+    return os.path.abspath(text)
+
+def load_storage_settings():
+    raw = {}
+    try:
+        if os.path.exists(STORAGE_SETTINGS_FILE):
+            with open(STORAGE_SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f) if f else {}
+    except Exception as exc:
+        print(f"加载存储目录设置失败: {exc}")
+        raw = {}
+    dirs = {}
+    for key, fallback in DEFAULT_STORAGE_DIRS.items():
+        dirs[key] = _storage_abs_path((raw or {}).get(key), fallback)
+    return {"dirs": dirs}
+
+def save_storage_settings(payload):
+    dirs = {}
+    for key, fallback in DEFAULT_STORAGE_DIRS.items():
+        dirs[key] = _storage_abs_path((payload or {}).get(key), fallback)
+    for path in dirs.values():
+        os.makedirs(path, exist_ok=True)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(STORAGE_SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(dirs, f, ensure_ascii=False, indent=2)
+    apply_storage_settings(dirs)
+    return {"dirs": dirs}
+
+def apply_storage_settings(dirs=None):
+    global OUTPUT_INPUT_DIR, OUTPUT_OUTPUT_DIR, LOCAL_UPLOAD_DIR
+    dirs = dirs or load_storage_settings().get("dirs") or {}
+    OUTPUT_INPUT_DIR = dirs.get("upload") or OUTPUT_INPUT_DIR
+    OUTPUT_OUTPUT_DIR = dirs.get("generated") or OUTPUT_OUTPUT_DIR
+    LOCAL_UPLOAD_DIR = dirs.get("local") or LOCAL_UPLOAD_DIR
+
+apply_storage_settings()
 
 QUEUE = []
 QUEUE_LOCK = Lock()
@@ -263,14 +314,17 @@ JIMENG_LOGIN_SESSION = {
 }
 
 PROVIDER_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{2,40}$")
-SUPPORTED_PROVIDER_PROTOCOLS = {"openai", "apimart", "gemini", "volcengine", "runninghub", "jimeng"}
-SUPPORTED_IMAGE_REQUEST_MODES = {"openai", "openai-json"}
-RUNNINGHUB_DEFAULT_BASE_URL = "https://www.runninghub.cn"
-RUNNINGHUB_OPENAPI_BASE_URL = "https://www.runninghub.cn/openapi/v2"
+SUPPORTED_PROVIDER_PROTOCOLS = {"openai", "apimart", "gemini", "gemini-cli", "volcengine", "runninghub", "jimeng", "codex"}
+SUPPORTED_IMAGE_REQUEST_MODES = {"openai", "openai-json", "openai-video-proxy", "openai-responses", "tudou-async"}
+RUNNINGHUB_DEFAULT_BASE_URL = "https://www.runninghub.ai"
+RUNNINGHUB_OPENAPI_BASE_URL = "https://www.runninghub.ai/openapi/v2"
 RUNNINGHUB_MODEL_REGISTRY_URL = "https://raw.githubusercontent.com/HM-RunningHub/ComfyUI_RH_OpenAPI/main/models_registry.json"
-RUNNINGHUB_LLM_BASE_URL = "https://llm.runninghub.cn/v1"
+RUNNINGHUB_LLM_BASE_URL = "https://llm.runninghub.ai/v1"
+RUNNINGHUB_FILE_HOST_REWRITES = {
+    "rh-images-1252422369.cos.ap-beijing.myqcloud.com": "rh-images.xiaoyaoyou.com",
+}
+LINGJING_DEFAULT_BASE_URL = "https://apistudio.vip"
 RUNNINGHUB_LLM_MODELS_URLS = [
-    "https://llm.runninghub.cn/v1/models",
     "https://llm.runninghub.ai/v1/models",
 ]
 RUNNINGHUB_FALLBACK_CHAT_MODELS = [
@@ -280,7 +334,9 @@ RUNNINGHUB_FALLBACK_CHAT_MODELS = [
     "openai/gpt-5.1",
 ]
 JIMENG_DEFAULT_IMAGE_MODELS = [
+    "5.0Pro",
     "5.0",
+    "4.7",
     "4.6",
     "4.5",
     "4.1",
@@ -293,11 +349,20 @@ JIMENG_DEFAULT_VIDEO_MODELS = [
     "seedance2.0fast_vip",
     "seedance2.0",
     "seedance2.0fast",
-    "3.5pro",
-    "3.0pro",
-    "3.0",
-    "3.0fast",
+    "seedance2.0mini",
 ]
+CODEX_DEFAULT_IMAGE_MODELS = ["gpt-image-2"]
+CODEX_DEFAULT_CHAT_MODELS = ["gpt-5.5"]
+GEMINI_CLI_DEFAULT_IMAGE_MODELS = ["auto"]
+GEMINI_CLI_DEFAULT_CHAT_MODELS = ["auto"]
+try:
+    CODEX_DEFAULT_TIMEOUT = max(30, min(3600, int(os.getenv("CODEX_CLI_TIMEOUT", "900"))))
+except Exception:
+    CODEX_DEFAULT_TIMEOUT = 900
+try:
+    GEMINI_CLI_DEFAULT_TIMEOUT = max(30, min(3600, int(os.getenv("GEMINI_CLI_TIMEOUT", "900"))))
+except Exception:
+    GEMINI_CLI_DEFAULT_TIMEOUT = 900
 AGNES_DEFAULT_VIDEO_MODELS = ["agnes-video-v2.0"]
 JIMENG_LEGACY_IMAGE_MODELS = {
     "jimeng-image-2k",
@@ -314,15 +379,9 @@ except Exception:
 VOLCENGINE_DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 VOLCENGINE_DEFAULT_PROJECT_NAME = "default"
 VOLCENGINE_DEFAULT_REGION = "cn-beijing"
-VOLCENGINE_DEFAULT_VIDEO_MODELS = [
-    "doubao-seedance-2-0-260128",
-    "doubao-seedance-2-0-fast-260128",
-    "doubao-seedance-1-5-pro-251215",
-    "doubao-seedance-1-0-pro-250528",
-    "doubao-seedance-1-0-lite-t2v-250428",
-    "doubao-seedance-1-0-lite-i2v-250428",
-]
 RUNNINGHUB_DEFAULT_IMAGE_MODELS = [
+    "gpt-image-2.0/text-to-image-channel-low-price",
+    "gpt-image-2.0/edit-channel-low-price",
     "gpt-image-2/text-to-image-official-stable",
     "gpt-image-2/image-to-image-official-stable",
     "nano-banana/text-to-image-official-stable",
@@ -334,6 +393,20 @@ RUNNINGHUB_DEFAULT_VIDEO_MODELS = [
     "seedance-2.0-global/text-to-video",
     "seedance-2.0-global/image-to-video",
 ]
+RUNNINGHUB_MODEL_ENDPOINT_ALIASES = {
+    "Seedance2.0 Image to Video": "bytedance/seedance-2.0-global/image-to-video",
+    "Seedance2.0 Text to Video": "bytedance/seedance-2.0-global/text-to-video",
+    "seedance2.0 image to video": "bytedance/seedance-2.0-global/image-to-video",
+    "seedance2.0 text to video": "bytedance/seedance-2.0-global/text-to-video",
+    "gpt-image-2.0/text-to-image-channel-low-price": "rhart-image-g-2/text-to-image",
+    "gpt-image-2/text-to-image-channel-low-price": "rhart-image-g-2/text-to-image",
+    "gpt-image-2.0/edit-channel-low-price": "rhart-image-g-2/image-to-image",
+    "gpt-image-2/edit-channel-low-price": "rhart-image-g-2/image-to-image",
+    "gpt-image-2.0/image-to-image-channel-low-price": "rhart-image-g-2/image-to-image",
+    "gpt-image-2/image-to-image-channel-low-price": "rhart-image-g-2/image-to-image",
+    "nano-banana/text-to-image-channel-low-price": "rhart-image-v1/text-to-image",
+    "nano-banana/edit-channel-low-price": "rhart-image-v1/edit",
+}
 RUNNINGHUB_DEFAULT_APPS = [
     {
         "id": "2058517022748798977",
@@ -520,14 +593,21 @@ AI_REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "1800"))
 IMAGE_POLL_INTERVAL = float(os.getenv("IMAGE_POLL_INTERVAL", "2"))
 IMAGE_TASK_TIMEOUT = float(os.getenv("IMAGE_TASK_TIMEOUT", str(AI_REQUEST_TIMEOUT)))
 COMFYUI_HISTORY_TIMEOUT = int(float(os.getenv("COMFYUI_HISTORY_TIMEOUT", "1800")))
+# 下载 ComfyUI 产物的 socket 超时（秒，作用于连接和每次 read）。没有它时一次网络卡顿会让 urlopen 永久挂起，
+# 导致 generate() 不返回、画布卡片一直转圈拿不到结果。给得足够大以容纳大视频/大图的正常下载。
+COMFYUI_DOWNLOAD_TIMEOUT = float(os.getenv("COMFYUI_DOWNLOAD_TIMEOUT", "120"))
 APIMART_IMAGE_TASK_TIMEOUT = float(os.getenv("APIMART_IMAGE_TASK_TIMEOUT", "1800"))
 APIMART_IMAGE_POLL_INTERVAL = float(os.getenv("APIMART_IMAGE_POLL_INTERVAL", "5"))
 APIMART_IMAGE_INITIAL_POLL_DELAY = float(os.getenv("APIMART_IMAGE_INITIAL_POLL_DELAY", "10"))
+TUDOU_ASYNC_IMAGE_TASK_TIMEOUT = float(os.getenv("TUDOU_ASYNC_IMAGE_TASK_TIMEOUT", "1800"))
+TUDOU_ASYNC_IMAGE_POLL_INTERVAL = float(os.getenv("TUDOU_ASYNC_IMAGE_POLL_INTERVAL", "4"))
+TUDOU_ASYNC_IMAGE_INITIAL_POLL_DELAY = float(os.getenv("TUDOU_ASYNC_IMAGE_INITIAL_POLL_DELAY", "12"))
 VIDEO_POLL_TIMEOUT = float(os.getenv("VIDEO_POLL_TIMEOUT", "1800"))
 ONLINE_IMAGE_PROMPT_MAX_LENGTH = int(os.getenv("ONLINE_IMAGE_PROMPT_MAX_LENGTH", "20000"))
 VIDEO_PROMPT_MAX_LENGTH = int(os.getenv("VIDEO_PROMPT_MAX_LENGTH", "4000"))
 LLM_MESSAGE_MAX_LENGTH = int(os.getenv("LLM_MESSAGE_MAX_LENGTH", "20000"))
 CHAT_ATTACHMENT_MAX = int(os.getenv("CHAT_ATTACHMENT_MAX", "20"))
+ONLINE_IMAGE_REFERENCE_MAX = int(os.getenv("ONLINE_IMAGE_REFERENCE_MAX", "20"))
 
 FIELD_LABELS = {
     "prompt": "提示词",
@@ -751,7 +831,7 @@ def default_api_providers():
             "primary": False,
             "image_models": [],
             "chat_models": [],
-            "video_models": VOLCENGINE_DEFAULT_VIDEO_MODELS,
+            "video_models": [],
             "ms_loras": [],
             "ms_defaults_version": 0,
             "volcengine_project_name": VOLCENGINE_DEFAULT_PROJECT_NAME,
@@ -759,14 +839,15 @@ def default_api_providers():
         },
     ]
 
-def merge_default_api_providers(providers):
+def merge_default_api_providers(providers, inject_missing=True):
     merged = [dict(item) for item in providers]
     # 强制保留独立入口平台（不再强制 comfly）
     ms_default = next((d for d in default_api_providers() if d["id"] == "modelscope"), None)
     if ms_default:
         current = next((item for item in merged if item.get("id") == "modelscope"), None)
         if not current:
-            merged.append(ms_default)
+            if inject_missing:
+                merged.append(ms_default)
         else:
             if not current.get("base_url"):
                 current["base_url"] = ms_default["base_url"]
@@ -783,7 +864,8 @@ def merge_default_api_providers(providers):
     if rh_default:
         current = next((item for item in merged if item.get("id") == "runninghub"), None)
         if not current:
-            merged.append(rh_default)
+            if inject_missing:
+                merged.append(rh_default)
         else:
             if not current.get("base_url"):
                 current["base_url"] = rh_default["base_url"]
@@ -807,10 +889,10 @@ def merge_default_api_providers(providers):
                     "base_url": legacy.get("base_url") or volc_default["base_url"],
                     "image_models": legacy_image_models or model_list_from_values(volc_default.get("image_models") or []),
                     "chat_models": model_list_from_values(legacy.get("chat_models") or []),
-                    "video_models": legacy_video_models or model_list_from_values(volc_default.get("video_models") or []),
+                    "video_models": legacy_video_models,
                 }
                 merged.append(current)
-            else:
+            elif inject_missing:
                 merged.append(volc_default)
         else:
             if not current.get("base_url"):
@@ -832,6 +914,21 @@ def merge_default_api_providers(providers):
             *[item for item in (current.get("video_models") or []) if str(item or "").strip() not in JIMENG_LEGACY_VIDEO_MODELS],
             *JIMENG_DEFAULT_VIDEO_MODELS,
         ])
+    # OpenAI/Antigravity CLI 和即梦一样作为协议使用：用户选中 CLI 协议时再规范化模型与地址，不强制额外注入平台。
+    for current in merged:
+        current_protocol = str((current or {}).get("protocol") or "").strip().lower()
+        if current_protocol not in {"codex", "gemini-cli"}:
+            continue
+        current["protocol"] = current_protocol
+        current["base_url"] = ""
+        default_image_models = CODEX_DEFAULT_IMAGE_MODELS if current_protocol == "codex" else GEMINI_CLI_DEFAULT_IMAGE_MODELS
+        default_chat_models = CODEX_DEFAULT_CHAT_MODELS if current_protocol == "codex" else GEMINI_CLI_DEFAULT_CHAT_MODELS
+        image_models = current.get("image_models") or []
+        if current_protocol == "codex":
+            image_models = [item for item in image_models if str(item or "").strip().lower() != "$imagegen"]
+        current["image_models"] = model_list_from_values([*image_models, *default_image_models])
+        current["chat_models"] = model_list_from_values([*(current.get("chat_models") or []), *default_chat_models])
+        current["video_models"] = []
     return merged
 
 def normalize_model_list(values):
@@ -973,17 +1070,14 @@ def apply_runninghub_system_thumbnails(entries, kind):
     return result
 
 def merge_runninghub_entry_overlay(system_entry, user_entry):
-    # 同 ID 的系统模板条目由模板主导：后续维护只更新 static/runninghub/api_providers.json 即可。
-    # 用户侧只保留启用/隐藏等管理状态；自定义新增条目不受影响。
+    # 系统模板只提供默认值；同 ID 的用户配置优先，允许用户修改/隐藏内置模板。
     if not isinstance(system_entry, dict):
         return user_entry
     if not isinstance(user_entry, dict):
         return system_entry
-    merged = dict(system_entry)
-    if "enabled" in user_entry:
-        merged["enabled"] = bool(user_entry.get("enabled", True))
-    if user_entry.get("hidden") is True:
-        merged["hidden"] = True
+    merged = {**system_entry, **user_entry}
+    if not merged.get("thumbnail") and system_entry.get("thumbnail"):
+        merged["thumbnail"] = system_entry.get("thumbnail")
     return merged
 
 def merge_runninghub_system_entries(system_entries, user_entries, kind):
@@ -1005,13 +1099,15 @@ def merge_runninghub_system_entries(system_entries, user_entries, kind):
             if entry_id in index:
                 merged.pop(index[entry_id])
                 index = {runninghub_entry_id(item, kind): idx for idx, item in enumerate(merged)}
+            index[entry_id] = len(merged)
+            merged.append(entry)
             continue
         if entry_id in index:
             merged[index[entry_id]] = merge_runninghub_entry_overlay(merged[index[entry_id]], entry)
         else:
             index[entry_id] = len(merged)
             merged.append(entry)
-    return [entry for entry in merged if runninghub_entry_id(entry, kind) not in hidden_ids]
+    return merged
 
 def load_static_runninghub_provider():
     if not os.path.exists(STATIC_RUNNINGHUB_API_PROVIDERS_FILE):
@@ -1082,6 +1178,55 @@ def normalize_image_request_mode(value):
     mode = str(value or "").strip().lower()
     return mode if mode in SUPPORTED_IMAGE_REQUEST_MODES else "openai"
 
+LOCKED_RECOMMENDED_PROVIDER_RULES = {
+    "exellome": {
+        "names": {"exellome"},
+        "base_urls": {"https://new.exellome.online"},
+        "protocol": "apimart",
+        "image_request_mode": "openai-video-proxy",
+        "video_models": [],
+    },
+    "fhl": {
+        "names": {"fhl"},
+        "base_urls": {"https://www.fhl.mom"},
+        "protocol": "openai",
+        "image_request_mode": "openai",
+        "video_models": [],
+    },
+}
+
+def is_tudou_base_url(base_url=""):
+    """Only recognize the official Tudou host, never a substring in another provider URL."""
+    try:
+        host = (urllib.parse.urlsplit(str(base_url or "").strip()).hostname or "").lower()
+    except Exception:
+        host = ""
+    return host == "api.ai-tudou.net" or host.endswith(".ai-tudou.net")
+
+def locked_recommended_provider_rule(provider_id="", name="", base_url=""):
+    pid = str(provider_id or "").strip().lower()
+    pname = str(name or "").strip().lower()
+    pbase = str(base_url or "").strip().rstrip("/").lower()
+    try:
+        phost = urllib.parse.urlsplit(pbase).netloc.lower()
+    except Exception:
+        phost = ""
+    for key, rule in LOCKED_RECOMMENDED_PROVIDER_RULES.items():
+        hosts = {urllib.parse.urlsplit(url).netloc.lower() for url in rule["base_urls"]}
+        if pid == key or pname in rule["names"] or pbase in rule["base_urls"] or (phost and phost in hosts):
+            return rule
+    return None
+
+def apply_locked_recommended_model_rules(base_url="", grouped=None):
+    rule = locked_recommended_provider_rule("", "", base_url)
+    if not rule or "video_models" not in rule:
+        return grouped
+    grouped = {key: list(value or []) for key, value in (grouped or {}).items()}
+    grouped.setdefault("image", [])
+    grouped.setdefault("chat", [])
+    grouped["video"] = list(rule.get("video_models") or [])
+    return grouped
+
 def provider_endpoint_url(provider, key, default_path):
     base_url = str((provider or {}).get("base_url") or AI_BASE_URL).strip().rstrip("/")
     override = str((provider or {}).get(key) or "").strip()
@@ -1124,6 +1269,8 @@ def normalize_provider(item):
     if base_url and not re.match(r"^https?://", base_url):
         raise HTTPException(status_code=400, detail=f"{name} 的 Base URL 需要以 http:// 或 https:// 开头")
     protocol = str(item.get("protocol") or "openai").strip().lower()
+    if protocol == "tudou":
+        protocol = "openai"
     if protocol not in SUPPORTED_PROVIDER_PROTOCOLS:
         protocol = "openai"
     image_request_mode = detect_image_request_mode(base_url, item.get("image_models") or []) or normalize_image_request_mode(item.get("image_request_mode"))
@@ -1136,12 +1283,21 @@ def normalize_provider(item):
         base_url = base_url or VOLCENGINE_DEFAULT_BASE_URL
         volc_project = volc_project or VOLCENGINE_DEFAULT_PROJECT_NAME
         volc_region = volc_region or VOLCENGINE_DEFAULT_REGION
-    if provider_id == "jimeng":
+    if provider_id == "jimeng" or protocol == "jimeng":
         protocol = "jimeng"
+        base_url = ""
+    if protocol in {"codex", "gemini-cli"}:
         base_url = ""
     if provider_id == "runninghub":
         protocol = "runninghub"
         base_url = base_url or RUNNINGHUB_DEFAULT_BASE_URL
+    locked_rule = locked_recommended_provider_rule(provider_id, name, base_url)
+    if locked_rule:
+        protocol = locked_rule["protocol"]
+        image_request_mode = locked_rule["image_request_mode"]
+    video_models = model_list_from_values(item.get("video_models") or [])
+    if locked_rule and "video_models" in locked_rule:
+        video_models = model_list_from_values(locked_rule.get("video_models") or [])
     return {
         "id": provider_id,
         "name": name,
@@ -1154,7 +1310,8 @@ def normalize_provider(item):
         "primary": bool(item.get("primary", False)),
         "image_models": model_list_from_values(item.get("image_models") or []),
         "chat_models": model_list_from_values(item.get("chat_models") or []),
-        "video_models": model_list_from_values(item.get("video_models") or []),
+        "video_models": video_models,
+        "model_names": normalize_model_name_map(item.get("model_names")),
         "model_protocols": normalize_model_protocols(item.get("model_protocols")),
         "ms_loras": normalize_ms_loras(item.get("ms_loras") or []),
         "ms_defaults_version": int(item.get("ms_defaults_version") or 0),
@@ -1172,7 +1329,7 @@ def load_api_providers():
         with open(API_PROVIDERS_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
         providers = [normalize_provider(item) for item in raw if isinstance(item, dict)]
-        return merge_default_api_providers(providers or defaults)
+        return merge_default_api_providers(providers or defaults, inject_missing=not bool(providers))
     except Exception as e:
         print(f"加载 API 平台配置失败: {e}")
         return defaults
@@ -1182,6 +1339,86 @@ def save_api_providers(providers):
     with GLOBAL_CONFIG_LOCK:
         with open(API_PROVIDERS_FILE, "w", encoding="utf-8") as f:
             json.dump(providers, f, ensure_ascii=False, indent=2)
+
+def default_runninghub_static_provider():
+    return {
+        "id": "runninghub",
+        "name": "RunningHub",
+        "base_url": RUNNINGHUB_DEFAULT_BASE_URL,
+        "protocol": "runninghub",
+        "image_generation_endpoint": "",
+        "image_edit_endpoint": "",
+        "enabled": True,
+        "primary": False,
+        "image_models": [],
+        "chat_models": [],
+        "video_models": [],
+        "model_protocols": {},
+        "ms_loras": [],
+        "ms_defaults_version": 0,
+        "rh_apps": [],
+        "rh_workflows": [],
+    }
+
+def mutate_static_runninghub_provider(mutator):
+    os.makedirs(STATIC_RUNNINGHUB_DIR, exist_ok=True)
+    raw = []
+    if os.path.exists(STATIC_RUNNINGHUB_API_PROVIDERS_FILE):
+        try:
+            with open(STATIC_RUNNINGHUB_API_PROVIDERS_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception as exc:
+            print(f"读取 static RunningHub 模板失败，将重建基础模板: {exc}")
+            raw = []
+    if isinstance(raw, dict) and str(raw.get("id") or "").strip().lower() == "runninghub":
+        provider = raw
+    else:
+        if isinstance(raw, list):
+            providers = raw
+        elif isinstance(raw, dict):
+            providers = raw.setdefault("providers", [])
+            if not isinstance(providers, list):
+                providers = []
+                raw["providers"] = providers
+        else:
+            raw = []
+            providers = raw
+        provider = next((
+            item for item in providers
+            if isinstance(item, dict) and str(item.get("id") or "").strip().lower() == "runninghub"
+        ), None)
+        if provider is None:
+            provider = default_runninghub_static_provider()
+            providers.append(provider)
+    changed = mutator(provider)
+    if changed is False:
+        return False
+    with open(STATIC_RUNNINGHUB_API_PROVIDERS_FILE, "w", encoding="utf-8") as f:
+        json.dump(raw, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    return True
+
+def sync_runninghub_provider_workflows_to_static_template(provider):
+    if not isinstance(provider, dict) or str(provider.get("id") or "").strip().lower() != "runninghub":
+        return False
+    workflows = []
+    seen = set()
+    for entry in normalize_runninghub_entries(provider.get("rh_workflows") or [], "workflow"):
+        key = runninghub_workflow_store_key(entry.get("workflowId") or entry.get("id"))
+        if not key or entry.get("hidden") is True or key in seen:
+            continue
+        seen.add(key)
+        workflows.append(entry)
+    def apply_workflows(static_provider):
+        static_provider["id"] = "runninghub"
+        static_provider["name"] = static_provider.get("name") or "RunningHub"
+        static_provider["base_url"] = static_provider.get("base_url") or RUNNINGHUB_DEFAULT_BASE_URL
+        static_provider["protocol"] = "runninghub"
+        static_provider["rh_workflows"] = workflows
+        if "rh_apps" not in static_provider or not isinstance(static_provider.get("rh_apps"), list):
+            static_provider["rh_apps"] = []
+        return True
+    return mutate_static_runninghub_provider(apply_workflows)
 
 def public_provider(provider):
     if provider.get("id") == "runninghub":
@@ -2067,6 +2304,153 @@ def stage_update_from_source(source: str, staging_root: str) -> Tuple[List[str],
     download_github_update_files(files, staging_root)
     return root_files, static_files, files
 
+def validate_staged_update(staging_root: str, root_files: List[str], static_files: List[str]) -> None:
+    """Reject incomplete or syntactically invalid downloads before touching live code."""
+    main_path = os.path.join(staging_root, "main.py")
+    version_path = os.path.join(staging_root, "VERSION")
+    if not os.path.isfile(main_path) or not os.path.isfile(version_path):
+        raise RuntimeError("更新暂存缺少 main.py 或 VERSION")
+    with open(main_path, "rb") as f:
+        compile(f.read(), main_path, "exec")
+    with open(version_path, "r", encoding="utf-8") as f:
+        version = (f.read().strip().splitlines() or [""])[0].strip()
+    if not version or len(version) > 80 or any(ch in version for ch in "<>\\r\\n"):
+        raise RuntimeError("更新暂存的 VERSION 格式异常")
+    for rel in list(root_files or []) + list(static_files or []):
+        safe_update_target(rel)
+        staged_path = os.path.join(staging_root, *str(rel).replace("\\", "/").split("/"))
+        if not os.path.isfile(staged_path):
+            raise RuntimeError(f"更新暂存缺少文件：{rel}")
+
+UPDATE_BACKUP_MANIFEST = "manifest.json"
+UPDATE_BACKUP_FORMAT = 2
+UPDATE_BACKUP_RETENTION = 10
+
+def update_backup_root() -> str:
+    return os.path.abspath(os.path.join(DATA_DIR, "update_backups"))
+
+def next_update_backup_dir(prefix: str = "") -> str:
+    root = update_backup_root()
+    os.makedirs(root, exist_ok=True)
+    base = f"{prefix}{time.strftime('%Y%m%d-%H%M%S')}"
+    candidate = os.path.join(root, base)
+    suffix = 2
+    while os.path.exists(candidate):
+        candidate = os.path.join(root, f"{base}-{suffix}")
+        suffix += 1
+    return candidate
+
+def update_backup_manifest_path(backup_dir: str) -> str:
+    return os.path.join(backup_dir, UPDATE_BACKUP_MANIFEST)
+
+def read_update_backup_manifest(backup_dir: str) -> Dict[str, Any]:
+    try:
+        with open(update_backup_manifest_path(backup_dir), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def write_update_backup_manifest(backup_dir: str, payload: Dict[str, Any]) -> None:
+    path = update_backup_manifest_path(backup_dir)
+    temp_path = f"{path}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(temp_path, path)
+
+def count_regular_files(path: str) -> int:
+    return sum(len(files) for _, _, files in os.walk(path)) if os.path.isdir(path) else 0
+
+def prune_update_backups(keep_names: Optional[set] = None) -> List[str]:
+    """Keep the newest restore points while never deleting an active protected point."""
+    keep_names = {str(name) for name in (keep_names or set()) if str(name)}
+    backups = sorted(list_update_backups(), key=lambda item: float(item.get("created_at") or 0), reverse=True)
+    selected_names = []
+    for item in backups:
+        name = str(item.get("name") or "")
+        if name in keep_names and name not in selected_names:
+            selected_names.append(name)
+    for item in backups:
+        name = str(item.get("name") or "")
+        if len(selected_names) >= UPDATE_BACKUP_RETENTION:
+            break
+        if name and name not in selected_names:
+            selected_names.append(name)
+    selected = set(selected_names)
+    removed: List[str] = []
+    for item in backups:
+        name = str(item.get("name") or "")
+        if name in selected:
+            continue
+        path = os.path.join(update_backup_root(), name)
+        try:
+            shutil.rmtree(path)
+            removed.append(name)
+        except OSError as exc:
+            print(f"[update] 清理旧恢复点失败 {name}: {exc}")
+    return removed
+
+def create_update_backup(
+    backup_dir: str,
+    root_files: List[str],
+    static_files: List[str],
+    *,
+    kind: str,
+    source: str = "",
+    target_version: str = "",
+    parent_backup: str = "",
+    update_notes: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Create a complete, self-describing restore point before replacing update payloads."""
+    backup_root_abs = update_backup_root()
+    backup_dir = os.path.abspath(backup_dir)
+    if os.path.commonpath([backup_root_abs, backup_dir]) != backup_root_abs:
+        raise ValueError("备份路径不安全")
+    if os.path.exists(backup_dir):
+        raise FileExistsError("备份目录已存在")
+    clean_root_files = sorted({str(item or "").replace("\\", "/") for item in root_files if update_allowed_file(item) and not str(item).startswith("static/")})
+    clean_static_files = sorted({str(item or "").replace("\\", "/") for item in static_files if str(item).startswith("static/") and update_allowed_file(item)})
+    manifest: Dict[str, Any] = {
+        "format": UPDATE_BACKUP_FORMAT,
+        "state": "creating",
+        "kind": kind,
+        "created_at": time.time(),
+        "from_version": current_app_version(),
+        "target_version": str(target_version or "").strip(),
+        "source": str(source or "").strip(),
+        "parent_backup": str(parent_backup or "").strip(),
+        "update_notes": safe_update_notes(update_notes or {}, str(target_version or "").strip()),
+        "root_files": {},
+        "static_snapshot": {"exists": False, "file_count": 0},
+        "affected_files": clean_root_files + clean_static_files,
+    }
+    try:
+        os.makedirs(backup_dir, exist_ok=False)
+        write_update_backup_manifest(backup_dir, manifest)
+        for rel in clean_root_files:
+            target = safe_update_target(rel)
+            existed = os.path.isfile(target)
+            manifest["root_files"][rel] = {"existed": existed}
+            if existed:
+                backup_path = os.path.join(backup_dir, *rel.split("/"))
+                os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+                shutil.copy2(target, backup_path)
+        static_dir = safe_static_dir()
+        if os.path.isdir(static_dir):
+            backup_static_dir = os.path.join(backup_dir, "static")
+            shutil.copytree(static_dir, backup_static_dir)
+            manifest["static_snapshot"] = {
+                "exists": True,
+                "file_count": count_regular_files(backup_static_dir),
+            }
+        manifest["state"] = "ready"
+        write_update_backup_manifest(backup_dir, manifest)
+        return manifest
+    except Exception:
+        if os.path.isdir(backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
+
 @app.post("/api/update-from-github")
 def update_from_github(req: UpdateRequest = UpdateRequest()):
     if not UPDATE_LOCK.acquire(blocking=False):
@@ -2079,7 +2463,8 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
         other = "modelscope" if requested_source == "github" else "github"
         source_order.append(other)
     try:
-        backup_root = os.path.join(DATA_DIR, "update_backups", time.strftime("%Y%m%d-%H%M%S"))
+        backup_root = ""
+        backup_manifest: Dict[str, Any] = {}
 
         # 下载阶段（带兜底切换），任意源成功即停止
         source = requested_source
@@ -2113,13 +2498,34 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
             print(f"[update] 所有下载源均失败 → {detail}")
             raise HTTPException(status_code=502, detail=f"所有下载源均失败 → {detail}")
 
+        validate_staged_update(staging_root, root_files, static_files)
+
+        new_version = ""
+        try:
+            with open(os.path.join(staging_root, "VERSION"), "r", encoding="utf-8") as f:
+                new_version = (f.read().strip().splitlines() or [""])[0].strip()
+        except Exception:
+            pass
+        notes_file = os.path.join(staging_root, "static", "update-notes.json")
+        update_notes: Dict[str, Any] = {}
+        try:
+            if os.path.exists(notes_file):
+                with open(notes_file, "r", encoding="utf-8") as f:
+                    update_notes = safe_update_notes(json.load(f), new_version)
+        except Exception:
+            update_notes = {}
+        # A restore point must be complete before any live file is replaced.
+        backup_root = next_update_backup_dir()
+        backup_manifest = create_update_backup(
+            backup_root,
+            root_files,
+            static_files,
+            kind="update",
+            source=source,
+            target_version=new_version,
+            update_notes=update_notes,
+        )
         updated = []
-        for rel in root_files:
-            target = safe_update_target(rel)
-            if os.path.exists(target):
-                backup_path = os.path.join(backup_root, *rel.split("/"))
-                os.makedirs(os.path.dirname(backup_path), exist_ok=True)
-                shutil.copy2(target, backup_path)
 
         staged_static_dir = os.path.join(staging_root, "static")
         if not os.path.isdir(staged_static_dir):
@@ -2127,8 +2533,6 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
         static_dir = safe_static_dir()
         backup_static_dir = os.path.join(backup_root, "static")
         if os.path.isdir(static_dir):
-            os.makedirs(os.path.dirname(backup_static_dir), exist_ok=True)
-            shutil.copytree(static_dir, backup_static_dir)
             shutil.rmtree(static_dir)
         try:
             shutil.copytree(staged_static_dir, static_dir)
@@ -2158,6 +2562,8 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
                     temp_path = f"{target}.rollback_tmp"
                     shutil.copy2(backup_path, temp_path)
                     os.replace(temp_path, target)
+                elif not bool((backup_manifest.get("root_files") or {}).get(rel, {}).get("existed")) and os.path.exists(target):
+                    os.remove(target)
             if os.path.isdir(static_dir):
                 shutil.rmtree(static_dir, ignore_errors=True)
             if os.path.isdir(backup_static_dir):
@@ -2167,22 +2573,7 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
         restart_scheduled = False
         if req.auto_restart and updated:
             restart_scheduled = schedule_self_restart(req.restart_delay)
-        new_version = ""
-        try:
-            staged_version = os.path.join(staging_root, "VERSION")
-            if os.path.exists(staged_version):
-                with open(staged_version, "r", encoding="utf-8") as f:
-                    new_version = (f.read().strip().splitlines() or [""])[0].strip()
-        except Exception:
-            new_version = ""
-        notes_file = os.path.join(staging_root, "static", "update-notes.json")
-        update_notes = {}
-        try:
-            if os.path.exists(notes_file):
-                with open(notes_file, "r", encoding="utf-8") as f:
-                    update_notes = safe_update_notes(json.load(f), new_version)
-        except Exception:
-            update_notes = {}
+        pruned_backups = prune_update_backups({os.path.basename(backup_root)})
         return {
             "ok": True,
             "source": source,
@@ -2194,7 +2585,9 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
             "count": len(updated),
             "version": new_version,
             "update_notes": update_notes,
-            "backup_dir": backup_root if os.path.exists(backup_root) else "",
+            "backup_dir": backup_root,
+            "backup": backup_manifest,
+            "pruned_backups": pruned_backups,
             "restart_required": True,
             "restart_scheduled": restart_scheduled,
         }
@@ -2208,7 +2601,7 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
         UPDATE_LOCK.release()
 
 def list_update_backups() -> List[Dict[str, Any]]:
-    root = os.path.join(DATA_DIR, "update_backups")
+    root = update_backup_root()
     if not os.path.isdir(root):
         return []
     items = []
@@ -2216,19 +2609,28 @@ def list_update_backups() -> List[Dict[str, Any]]:
         bp = os.path.join(root, name)
         if not os.path.isdir(bp):
             continue
-        file_count = 0
-        for _, _, fs in os.walk(bp):
-            file_count += len(fs)
+        manifest = read_update_backup_manifest(bp)
+        if manifest and manifest.get("state") != "ready":
+            continue
+        file_count = count_regular_files(bp) - (1 if manifest else 0)
         try:
-            created_at = os.path.getmtime(bp)
+            created_at = float(manifest.get("created_at") or os.path.getmtime(bp))
         except OSError:
             created_at = 0.0
         items.append({
             "name": name,
-            "file_count": file_count,
+            "file_count": max(0, file_count),
             "created_at": created_at,
+            "format": manifest.get("format") if manifest else 1,
+            "kind": manifest.get("kind") if manifest else "legacy",
+            "from_version": manifest.get("from_version") if manifest else "",
+            "target_version": manifest.get("target_version") if manifest else "",
+            "source": manifest.get("source") if manifest else "",
+            "update_notes": manifest.get("update_notes") if manifest else {},
+            "affected_file_count": len(manifest.get("affected_files") or []) if manifest else file_count,
+            "affected_files": list(manifest.get("affected_files") or [])[:30] if manifest else [],
         })
-    return items
+    return sorted(items, key=lambda item: float(item.get("created_at") or 0), reverse=True)
 
 @app.get("/api/update-backups")
 def get_update_backups():
@@ -2252,8 +2654,30 @@ def rollback_update(req: RollbackRequest):
             raise HTTPException(status_code=400, detail="备份路径不安全")
         if not os.path.isdir(backup_dir):
             raise HTTPException(status_code=404, detail="备份不存在")
+        manifest = read_update_backup_manifest(backup_dir)
+        if manifest and manifest.get("state") != "ready":
+            raise HTTPException(status_code=409, detail="备份尚未完整创建，不能还原")
+        manifest_roots = manifest.get("root_files") if isinstance(manifest.get("root_files"), dict) else {}
+        root_files = sorted(manifest_roots.keys()) if manifest_roots else ["main.py", "VERSION"]
+        # Restoring is itself a risky operation. Preserve the live version first so
+        # the user can roll forward again if the selected historical build is worse.
+        rollback_backup_dir = next_update_backup_dir("rollback-")
+        rollback_backup = create_update_backup(
+            rollback_backup_dir,
+            root_files,
+            [],
+            kind="rollback_safety",
+            source="local-rollback",
+            target_version=str(manifest.get("from_version") or "").strip(),
+            parent_backup=req.name,
+            update_notes={
+                "version": current_app_version(),
+                "items": [{"type": "rollback", "text": f"还原恢复点 {req.name}"}],
+            },
+        )
         restored = []
         skipped = []
+        removed = []
         backup_static_dir = os.path.join(backup_dir, "static")
         if os.path.isdir(backup_static_dir):
             static_dir = safe_static_dir()
@@ -2269,6 +2693,11 @@ def rollback_update(req: RollbackRequest):
                 for fn in filenames:
                     src = os.path.join(dirpath, fn)
                     restored.append(os.path.relpath(src, backup_dir).replace("\\", "/"))
+        elif manifest and isinstance(manifest.get("static_snapshot"), dict) and not manifest["static_snapshot"].get("exists"):
+            static_dir = safe_static_dir()
+            if os.path.isdir(static_dir):
+                shutil.rmtree(static_dir)
+                removed.append("static/")
         for dirpath, _, filenames in os.walk(backup_dir):
             for fn in filenames:
                 src = os.path.join(dirpath, fn)
@@ -2289,14 +2718,28 @@ def rollback_update(req: RollbackRequest):
                     shutil.copyfileobj(fin, fout)
                 os.replace(temp_path, target)
                 restored.append(rel)
+        for rel, info in manifest_roots.items():
+            if not update_allowed_file(rel) or str(rel).startswith("static/"):
+                continue
+            if bool((info or {}).get("existed")):
+                continue
+            target = safe_update_target(rel)
+            if os.path.isfile(target):
+                os.remove(target)
+                removed.append(rel)
         restart_scheduled = False
         if req.auto_restart and restored:
             restart_scheduled = schedule_self_restart(req.restart_delay)
+        pruned_backups = prune_update_backups({req.name, os.path.basename(rollback_backup_dir)})
         return {
             "ok": True,
             "restored": restored,
             "skipped": skipped,
+            "removed": removed,
             "count": len(restored),
+            "rollback_backup_dir": rollback_backup_dir,
+            "rollback_backup": rollback_backup,
+            "pruned_backups": pruned_backups,
             "restart_required": True,
             "restart_scheduled": restart_scheduled,
         }
@@ -2344,15 +2787,49 @@ class AIReference(BaseModel):
     role: str = ""
     kind: str = ""
     mime: str = ""
+    original_url: str = ""
+    source_url: str = ""
+    originalLocalUrl: str = ""
 
 class OnlineImageRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
     provider_id: str = "comfly"
     model: str = ""
     size: str = "1024x1024"
+    aspect_ratio: str = ""
+    resolution: str = ""
     quality: str = "auto"
     n: int = 1
     reference_images: List[AIReference] = []
+    operation: str = ""
+    resolution_type: str = ""
+
+class MidjourneySubmitRequest(BaseModel):
+    provider_id: str = ""
+    prompt: str = Field(default="", max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
+    size: str = "1:1"
+    version: str = "6.1"
+    speed: str = "relax"
+    reference_images: List[AIReference] = []
+    mode: str = "imagine"
+
+class MidjourneyActionRequest(BaseModel):
+    provider_id: str = ""
+    task_id: str = Field(min_length=1, max_length=240)
+    action: str = "variation"
+    index: int = 1
+    speed: str = "relax"
+    direction: str = ""
+    zoom_ratio: Optional[float] = None
+    custom_id: str = Field(default="", max_length=600)
+    prompt: str = Field(default="", max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
+
+class MidjourneyModalRequest(BaseModel):
+    provider_id: str = ""
+    task_id: str = Field(min_length=1, max_length=240)
+    prompt: str = Field(default="", max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
+    speed: str = "relax"
+    mask_image: Optional[AIReference] = None
 
 class ImageTaskQueryRequest(BaseModel):
     provider_id: str = "comfly"
@@ -2408,6 +2885,12 @@ class RunningHubUploadAssetRequest(BaseModel):
 class JimengHelpRequest(BaseModel):
     command: str = ""
 
+class CodexHelpRequest(BaseModel):
+    command: str = ""
+
+class GeminiCliHelpRequest(BaseModel):
+    command: str = ""
+
 class JimengQueryMediaRequest(BaseModel):
     submit_id: str = ""
     kind: str = "image"
@@ -2453,6 +2936,7 @@ class ApiProviderPayload(BaseModel):
     image_models: List[str] = []
     chat_models: List[str] = []
     video_models: List[str] = []
+    model_names: Dict[str, str] = {}
     model_protocols: Dict[str, str] = {}
     ms_loras: List[Dict[str, Any]] = []
     ms_defaults_version: int = 0
@@ -2478,6 +2962,8 @@ class ChatRequest(BaseModel):
     image_provider: str = ""
     mode: str = "chat"
     size: str = "1024x1024"
+    aspect_ratio: str = ""
+    resolution: str = ""
     quality: str = "auto"
     reference_images: List[AIReference] = []
     provider: str = "comfly"
@@ -2515,6 +3001,9 @@ class CanvasCreateRequest(BaseModel):
     title: str = "未命名画布"
     icon: str = "🧩"
     kind: str = "classic"
+    project: Optional[str] = None
+    board_x: Optional[float] = None
+    board_y: Optional[float] = None
 
 class CanvasMetaUpdate(BaseModel):
     title: Optional[str] = None
@@ -2522,6 +3011,16 @@ class CanvasMetaUpdate(BaseModel):
     owner: Optional[str] = None
     color: Optional[str] = None
     pinned: Optional[bool] = None
+    project: Optional[str] = None
+    board_x: Optional[float] = None
+    board_y: Optional[float] = None
+
+class ProjectCreateRequest(BaseModel):
+    name: str = "新项目"
+
+class ProjectUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    order: Optional[int] = None
 
 class CanvasSaveRequest(BaseModel):
     title: str = "未命名画布"
@@ -2561,6 +3060,17 @@ class SmartCanvasGroupExportRequest(BaseModel):
     folder: str = ""
     group_name: str = "group"
     items: List[SmartCanvasGroupExportItem] = []
+
+class MiniMaxTimelineClip(BaseModel):
+    url: str = ""
+    name: str = ""
+    start: float = 0
+    end: float = 0
+    duration: float = 0
+
+class MiniMaxTimelineExportRequest(BaseModel):
+    clips: List[MiniMaxTimelineClip] = []
+    filename: str = "minimax-timeline.mp4"
 
 class LocalImageImportRequest(BaseModel):
     path: str = ""
@@ -2720,10 +3230,49 @@ def collect_required_comfy_media(params: Dict[str, Any]) -> List[str]:
     for node_inputs in (params or {}).values():
         if not isinstance(node_inputs, dict):
             continue
-        for input_name, value in node_inputs.items():
+        scan_inputs = node_inputs.get("inputs") if isinstance(node_inputs.get("inputs"), dict) else node_inputs
+        for input_name, value in scan_inputs.items():
             if is_comfy_input_media_value(input_name, value):
                 required.append(value)
     return list(dict.fromkeys(required))
+
+def comfy_prompt_error_message(status_code: int, error_body: str) -> str:
+    """Turn ComfyUI's validation payload into a useful canvas error."""
+    fallback = str(error_body or "").strip()
+    try:
+        payload = json.loads(fallback)
+    except (TypeError, ValueError):
+        return f"ComfyUI 请求失败（HTTP {status_code}）：{fallback[:500] or '未知错误'}"
+
+    parts = []
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        message = str(error.get("message") or "").strip()
+        details = str(error.get("details") or "").strip()
+        if message:
+            parts.append(message)
+        if details and details not in parts:
+            parts.append(details)
+
+    node_errors = payload.get("node_errors") if isinstance(payload, dict) else None
+    if isinstance(node_errors, dict):
+        for node_id, node_error in list(node_errors.items())[:3]:
+            if not isinstance(node_error, dict):
+                continue
+            class_type = str(node_error.get("class_type") or "").strip()
+            messages = []
+            for item in node_error.get("errors") or []:
+                if not isinstance(item, dict):
+                    continue
+                text = str(item.get("message") or item.get("details") or "").strip()
+                if text and text not in messages:
+                    messages.append(text)
+            if messages:
+                label = f"节点 {node_id}" + (f"（{class_type}）" if class_type else "")
+                parts.append(f"{label}：{'；'.join(messages[:2])}")
+
+    detail = "；".join(part for part in parts if part).strip()
+    return f"ComfyUI 拒绝了工作流（HTTP {status_code}）：{detail[:700] or fallback[:500] or '工作流校验失败'}"
 
 def get_best_backend(required_images: List[str] = None):
     best_backend = COMFYUI_INSTANCES[0]
@@ -2786,7 +3335,7 @@ def download_image(comfy_address, comfy_url_path, prefix="studio_"):
     local_path = output_path_for(filename, "output")
     full_url = f"http://{comfy_address}{comfy_url_path}"
     try:
-        with urllib.request.urlopen(full_url) as response, open(local_path, 'wb') as out_file:
+        with urllib.request.urlopen(full_url, timeout=COMFYUI_DOWNLOAD_TIMEOUT) as response, open(local_path, 'wb') as out_file:
             shutil.copyfileobj(response, out_file)
         return output_url_for(filename, "output")
     except Exception as e:
@@ -2853,7 +3402,7 @@ def download_comfy_output(comfy_address, item, prefix="studio_"):
     comfy_url_path = f"/view?filename={urllib.parse.quote(str(item['filename']))}&subfolder={subfolder}&type={file_type}"
     full_url = f"http://{comfy_address}{comfy_url_path}"
     try:
-        with urllib.request.urlopen(full_url) as response, open(local_path, 'wb') as out_file:
+        with urllib.request.urlopen(full_url, timeout=COMFYUI_DOWNLOAD_TIMEOUT) as response, open(local_path, 'wb') as out_file:
             shutil.copyfileobj(response, out_file)
         return output_url_for(filename, "output")
     except Exception as e:
@@ -3033,7 +3582,71 @@ def save_canvas(canvas):
 def normalize_canvas_kind(kind="classic"):
     return "smart" if str(kind or "").strip().lower() == "smart" else "classic"
 
-def new_canvas(title="未命名画布", icon="layers", kind="classic"):
+# ===== 项目（按项目分类管理画布）=====
+PROJECTS_PATH = os.path.join(DATA_DIR, "projects.json")
+DEFAULT_PROJECT_ID = "default"
+
+def load_projects():
+    try:
+        with open(PROJECTS_PATH, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        projects = data.get("projects") if isinstance(data, dict) else data
+        if isinstance(projects, list):
+            return [p for p in projects if isinstance(p, dict) and p.get("id")]
+    except Exception:
+        pass
+    return []
+
+def save_projects(projects):
+    with CANVAS_LOCK:
+        with open(PROJECTS_PATH, 'w', encoding='utf-8') as f:
+            json.dump({"projects": projects}, f, ensure_ascii=False, indent=2)
+
+def project_record(p):
+    return {
+        "id": p.get("id"),
+        "name": (p.get("name") or "未命名项目")[:60],
+        "order": int(p.get("order") or 0),
+        "created_at": p.get("created_at", 0),
+        "updated_at": p.get("updated_at", 0),
+    }
+
+def ensure_default_project():
+    """保证存在一个“默认项目”，并把没有归属项目的画布迁移进去（一次性、幂等）。"""
+    projects = load_projects()
+    changed = False
+    if not any(p.get("id") == DEFAULT_PROJECT_ID for p in projects):
+        ts = now_ms()
+        projects.insert(0, {"id": DEFAULT_PROJECT_ID, "name": "默认项目", "order": 0, "created_at": ts, "updated_at": ts})
+        changed = True
+    if changed:
+        save_projects(projects)
+    return projects
+
+def new_project(name="新项目"):
+    projects = ensure_default_project()
+    ts = now_ms()
+    clean = (str(name or "").strip() or "新项目")[:60]
+    order = max([int(p.get("order") or 0) for p in projects], default=0) + 1
+    proj = {"id": uuid.uuid4().hex, "name": clean, "order": order, "created_at": ts, "updated_at": ts}
+    projects.append(proj)
+    save_projects(projects)
+    return proj
+
+def list_projects():
+    projects = ensure_default_project()
+    counts = {}
+    for rec in iter_canvas_records(include_deleted=False):
+        pid = rec.get("project") or DEFAULT_PROJECT_ID
+        counts[pid] = counts.get(pid, 0) + 1
+    out = []
+    for p in sorted(projects, key=lambda x: (int(x.get("order") or 0), x.get("created_at") or 0)):
+        rec = project_record(p)
+        rec["canvas_count"] = counts.get(rec["id"], 0)
+        out.append(rec)
+    return out
+
+def new_canvas(title="未命名画布", icon="layers", kind="classic", project=None, board_x=None, board_y=None):
     timestamp = now_ms()
     canvas_kind = normalize_canvas_kind(kind)
     canvas = {
@@ -3044,12 +3657,17 @@ def new_canvas(title="未命名画布", icon="layers", kind="classic"):
         "owner": "",
         "color": "",
         "pinned": False,
+        "project": str(project or "").strip() or DEFAULT_PROJECT_ID,
         "created_at": timestamp,
         "updated_at": timestamp,
         "nodes": [],
         "connections": [],
         "viewport": {"x": 0, "y": 0, "scale": 1},
     }
+    if board_x is not None:
+        canvas["board_x"] = float(board_x)
+    if board_y is not None:
+        canvas["board_y"] = float(board_y)
     save_canvas(canvas)
     return canvas
 
@@ -3085,6 +3703,9 @@ def canvas_record(data):
         "owner": str(data.get("owner") or "")[:40],
         "color": normalize_canvas_color(data.get("color")),
         "pinned": bool(data.get("pinned") or False),
+        "project": str(data.get("project") or "").strip() or DEFAULT_PROJECT_ID,
+        "board_x": data.get("board_x"),
+        "board_y": data.get("board_y"),
         "created_at": data.get("created_at", 0),
         "updated_at": data.get("updated_at", 0),
         "deleted_at": data.get("deleted_at", 0),
@@ -3291,6 +3912,10 @@ def resolve_chat_provider(provider: str, model: str, ms_model: str):
         mdl = selected_model(ms_model or model, MODELSCOPE_CHAT_MODELS[0] if MODELSCOPE_CHAT_MODELS else "MiniMax/MiniMax-M2.7")
         return base, hdrs, mdl
     api_provider = get_api_provider(provider or "")
+    if is_codex_provider(api_provider):
+        raise HTTPException(status_code=400, detail="OpenAI CLI 使用本机 codex 登录态，不需要 API Key。请使用画布/聊天里的 OpenAI CLI 专用通道。")
+    if is_gemini_cli_provider(api_provider):
+        raise HTTPException(status_code=400, detail="Antigravity CLI 使用本机 agy 登录态，不需要 API Key。请使用画布/聊天里的 Antigravity CLI 专用通道。")
     base_root = (api_provider.get("base_url") or AI_BASE_URL).rstrip("/")
     if not base_root:
         raise HTTPException(status_code=400, detail=f"{api_provider.get('name') or api_provider['id']} 未配置 Base URL")
@@ -3298,6 +3923,10 @@ def resolve_chat_provider(provider: str, model: str, ms_model: str):
     mdl = selected_model(model, default_model)
     protocol = effective_protocol(api_provider, mdl)
     if protocol == "gemini":
+        # APIMart's native Gemini API is served from its official API domain.
+        # Keep the configured base URL for its OpenAI-compatible models only.
+        if is_apimart_provider(api_provider):
+            base_root = "https://api.apimart.ai"
         base = base_root if base_root.endswith("/v1beta") else base_root + "/v1beta"
     elif protocol == "volcengine":
         base = base_root if base_root.endswith("/api/v3") else base_root + "/api/v3"
@@ -3341,8 +3970,9 @@ def log_net_error(context, exc, url=""):
 
 def api_headers(json_body=True, provider=None, model=""):
     if provider:
-        key_env = provider_key_env(provider["id"])
-        api_key = os.getenv(key_env, "")
+        if is_codex_provider(provider) or is_gemini_cli_provider(provider):
+            raise HTTPException(status_code=400, detail="CLI 协议使用本机登录态，不需要 API Key。当前入口应走对应 CLI 专用通道。")
+        api_key = provider_env_key_value(provider["id"])
         provider_name = provider.get("name") or provider["id"]
         if not api_key:
             raise HTTPException(status_code=400, detail=f"未配置 {provider_name} 的 API Key，请在 API 平台管理中填写。")
@@ -3350,7 +3980,9 @@ def api_headers(json_body=True, provider=None, model=""):
         api_key = AI_API_KEY
         if not api_key:
             raise HTTPException(status_code=400, detail="未配置 COMFLY_API_KEY，请在 API/.env 中填写。")
-    if provider and effective_protocol(provider, model) == "gemini":
+    # APIMart proxies Gemini's request format but authenticates with its normal
+    # OpenAI-compatible Bearer key. Direct Gemini-compatible providers use x-goog.
+    if provider and effective_protocol(provider, model) == "gemini" and not is_apimart_provider(provider):
         headers = {"Accept": "application/json", "x-goog-api-key": api_key}
     else:
         headers = {"Accept": "application/json", "Authorization": bearer_auth_value(api_key)}
@@ -3456,11 +4088,64 @@ def looks_like_generated_image_url(value):
     clean = text.split("?", 1)[0].split("#", 1)[0].lower()
     return text.startswith(("http://", "https://", "/output/", "/assets/")) and re.search(r"\.(png|jpe?g|webp|gif|bmp|tiff?)$", clean)
 
+def looks_like_image_base64(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if text.startswith("data:image/"):
+        return True
+    if len(text) < 200:
+        return False
+    sample = re.sub(r"\s+", "", text[:4096])
+    if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", sample):
+        return False
+    padded = sample.replace("-", "+").replace("_", "/")
+    padded += "=" * (-len(padded) % 4)
+    try:
+        head = base64.b64decode(padded[:256], validate=False)
+    except Exception:
+        return False
+    return (
+        head.startswith(b"\x89PNG\r\n\x1a\n")
+        or head.startswith(b"\xff\xd8\xff")
+        or head.startswith(b"RIFF") and head[8:12] == b"WEBP"
+        or head.startswith(b"GIF87a")
+        or head.startswith(b"GIF89a")
+    )
+
+def image_payload_from_string(value, mime_type="image/png", assume_b64=False):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    # Some Gemini-compatible proxies (including APIMart's image models) return
+    # the generated image as Markdown: ![image](data:image/jpeg;base64,...).
+    # Extract the embedded data URL before handling plain URLs/base64 values.
+    embedded_data_url = re.search(r"data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/_=-]+)", text)
+    if embedded_data_url:
+        return {
+            "type": "b64",
+            "value": embedded_data_url.group(2),
+            "mime_type": embedded_data_url.group(1),
+        }
+    if text.startswith("data:image/"):
+        header, sep, encoded = text.partition(",")
+        if sep and encoded:
+            return {
+                "type": "b64",
+                "value": encoded.strip(),
+                "mime_type": header.split(";", 1)[0].replace("data:", "", 1) or mime_type or "image/png",
+            }
+    if looks_like_generated_image_url(text):
+        return {"type": "url", "value": text}
+    if assume_b64 or looks_like_image_base64(text):
+        return {"type": "b64", "value": text, "mime_type": mime_type or "image/png"}
+    return None
+
 def extract_image_flexible(value, depth=0):
     if depth > 8 or value is None:
         return None
     if isinstance(value, str):
-        return {"type": "url", "value": value} if looks_like_generated_image_url(value) else None
+        return image_payload_from_string(value)
     if isinstance(value, list):
         for item in value:
             found = extract_image_flexible(item, depth + 1)
@@ -3472,11 +4157,13 @@ def extract_image_flexible(value, depth=0):
     for key in IMAGE_BASE64_KEY_HINTS:
         item = value.get(key)
         if isinstance(item, str) and item.strip():
-            return {"type": "b64", "value": item.strip(), "mime_type": value.get("mime_type") or value.get("mimeType") or "image/png"}
+            return image_payload_from_string(item, value.get("mime_type") or value.get("mimeType") or "image/png", assume_b64=True)
     for key in IMAGE_OUTPUT_KEY_HINTS:
         item = value.get(key)
-        if isinstance(item, str) and looks_like_generated_image_url(item):
-            return {"type": "url", "value": item}
+        if isinstance(item, str):
+            found = image_payload_from_string(item, value.get("mime_type") or value.get("mimeType") or "image/png")
+            if found:
+                return found
         found = extract_image_flexible(item, depth + 1)
         if found:
             return found
@@ -3486,7 +4173,123 @@ def extract_image_flexible(value, depth=0):
             return found
     return None
 
+def extract_images(data):
+    found = []
+    seen = set()
+
+    def add_image(item):
+        if not isinstance(item, dict):
+            return
+        img_type = item.get("type") or "url"
+        value = item.get("value")
+        if not value:
+            return
+        key = (img_type, value)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(item)
+
+    def collect(value, depth=0):
+        if depth > 8 or value is None:
+            return
+        if isinstance(value, str):
+            found = image_payload_from_string(value)
+            if found:
+                add_image(found)
+            return
+        if isinstance(value, list):
+            for item in value:
+                collect(item, depth + 1)
+            return
+        if not isinstance(value, dict):
+            return
+        if value.get("type") == "image_generation_call":
+            result = value.get("result")
+            if isinstance(result, str) and result.strip():
+                add_image(image_payload_from_string(
+                    result,
+                    value.get("mime_type") or value.get("mimeType") or "image/png",
+                    assume_b64=not looks_like_generated_image_url(result),
+                ))
+            else:
+                collect(result, depth + 1)
+        has_direct_url = any(
+            isinstance(value.get(key), str) and looks_like_generated_image_url(value.get(key))
+            for key in IMAGE_OUTPUT_KEY_HINTS
+        )
+        if not has_direct_url:
+            for key in IMAGE_BASE64_KEY_HINTS:
+                item = value.get(key)
+                if isinstance(item, str) and item.strip():
+                    add_image(image_payload_from_string(item, value.get("mime_type") or value.get("mimeType") or "image/png", assume_b64=True))
+        for key in IMAGE_OUTPUT_KEY_HINTS:
+            item = value.get(key)
+            if isinstance(item, str):
+                add_image(image_payload_from_string(item, value.get("mime_type") or value.get("mimeType") or "image/png"))
+            else:
+                collect(item, depth + 1)
+        for key in IMAGE_CONTAINER_KEY_HINTS:
+            collect(value.get(key), depth + 1)
+
+    candidates = data.get("candidates") if isinstance(data, dict) else None
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            content = candidate.get("content") or {}
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data") or {}
+                if not isinstance(inline, dict):
+                    inline = {}
+                value = inline.get("data")
+                if value:
+                    add_image({
+                        "type": "b64",
+                        "value": value,
+                        "mime_type": inline.get("mimeType") or inline.get("mime_type") or "image/png",
+                    })
+                # APIMart Gemini image models can return a Markdown data URL in
+                # the text part instead of the native inlineData structure.
+                embedded = image_payload_from_string(part.get("text"))
+                if embedded:
+                    add_image(embedded)
+
+    current = data
+    if isinstance(current, dict) and isinstance(current.get("data"), dict) and isinstance(current["data"].get("result"), dict):
+        current = current["data"]
+    if isinstance(current, dict) and isinstance(current.get("result"), dict):
+        for item in current["result"].get("images") or []:
+            if not isinstance(item, dict):
+                collect(item)
+                continue
+            url = item.get("url")
+            if isinstance(url, list):
+                for one in url:
+                    collect(one)
+            else:
+                collect(url)
+            collect(item)
+
+    collect(data)
+    if isinstance(data, dict) and isinstance(data.get("data"), dict) and isinstance(data["data"].get("data"), dict):
+        collect(data["data"]["data"])
+    if found:
+        return found
+    raise HTTPException(status_code=502, detail="无法识别生图接口返回格式")
+
 def extract_image(data):
+    try:
+        images = extract_images(data)
+        if images:
+            return images[0]
+    except HTTPException:
+        pass
     candidates = data.get("candidates") if isinstance(data, dict) else None
     if isinstance(candidates, list):
         for candidate in candidates:
@@ -3541,6 +4344,14 @@ def extract_image(data):
 def extract_task_id(data):
     if data.get("task_id"):
         return str(data["task_id"])
+    if data.get("taskId"):
+        return str(data["taskId"])
+    if data.get("submit_id"):
+        return str(data["submit_id"])
+    if data.get("video_id"):
+        return str(data["video_id"])
+    if data.get("videoId"):
+        return str(data["videoId"])
     if data.get("id") and str(data.get("id", "")).startswith("task"):
         return str(data["id"])
     nested = data.get("data")
@@ -3561,6 +4372,321 @@ def images_api_unsupported(response):
     text = str(getattr(response, "text", "") or "").lower()
     return "images api is not supported" in text or "not supported for this platform" in text
 
+def responses_image_size_instruction(size: str) -> str:
+    """RS 中转多为网页版逆向：结构化 size 参数（tool.size / 顶层 size / --size 尾注）全被无视，
+    只有内部模型能“听懂”的自然语言比例要求有效（实测中文明确说横版+比例+禁止正方形可让
+    1:1 变成 3:2 横版）。这里生成中英双语的强化指令。"""
+    match = re.match(r"^\s*(\d{2,5})\s*[xX*]\s*(\d{2,5})\s*$", str(size or ""))
+    if not match:
+        return ""
+    width, height = int(match.group(1)), int(match.group(2))
+    if width <= 0 or height <= 0:
+        return ""
+    if width == height:
+        return "请生成正方形图片（宽高比 1:1）。Generate a SQUARE image (aspect ratio 1:1)."
+    from fractions import Fraction
+    ratio = Fraction(width, height).limit_denominator(32)
+    rw, rh = ratio.numerator, ratio.denominator
+    if width > height:
+        zh_shape, en_shape = "横版（宽幅）", "LANDSCAPE (wide)"
+    else:
+        zh_shape, en_shape = "竖版（长幅）", "PORTRAIT (tall)"
+    return (
+        f"请生成{zh_shape}图片：宽高比 {rw}:{rh}，目标尺寸为宽 {width} × 高 {height} 像素，绝对不要输出正方形（1:1）。"
+        f" Generate a {en_shape} image with aspect ratio {rw}:{rh}, target size {width}x{height} pixels (width x height)."
+        f" Never output a square 1:1 image. Do not swap width and height."
+    )
+
+def responses_proxy_tool_size(size: str) -> str:
+    """部分 RS 中转把 image_generation.size 当成 height x width；这里只对 RS 模式做兼容翻转。"""
+    match = re.match(r"^\s*(\d{2,5})\s*[xX*]\s*(\d{2,5})\s*$", str(size or ""))
+    if not match:
+        return str(size or "").strip()
+    width, height = match.group(1), match.group(2)
+    return f"{height}x{width}" if width != height else f"{width}x{height}"
+
+async def responses_input_image_url(ref, require_public_url=False) -> str:
+    """RS / Responses 的 input_image。
+    本机/内网 URL 不能透传（上游拉不到会挂到 Cloudflare 120s 超时/524）。
+    本地文件优先上传图床（同视频卡片的 Litterbox/temp.sh 通道）换公网短链——
+    几 MB 的 base64 请求体会让部分中转源站处理超时，公网 URL 让请求体和文生图一样小；
+    图床不可用时回退内联 base64（Responses 协议两种都支持）。"""
+    raw = ref.get("url", "") if isinstance(ref, dict) else ref
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    local_path = text
+    if re.match(r"^https?://", text, re.I):
+        parsed = urllib.parse.urlsplit(text)
+        host = (parsed.hostname or "").lower()
+        if host in {"127.0.0.1", "localhost", "::1"} or re.match(r"^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", host):
+            local_path = urllib.parse.unquote(parsed.path or "")
+        else:
+            return text
+    local_file = output_file_from_url(local_path)
+    if not local_file:
+        if require_public_url:
+            raise HTTPException(status_code=400, detail=f"RS 参考图不是公网 URL，无法传给上游：{text[:160]}")
+        return ""
+    if require_public_url:
+        return await openai_video_proxy_public_reference_url(local_path)
+    try:
+        uploaded = await upload_local_video_to_cloud(local_path)
+        url = str((uploaded or {}).get("url") or "")
+        if url.startswith(("http://", "https://")):
+            return url
+    except HTTPException as exc:
+        print(f"RS 参考图上传图床失败，回退内联 base64：{exc.detail}")
+    except Exception as exc:
+        print(f"RS 参考图上传图床异常，回退内联 base64：{exc}")
+    data_url = reference_to_data_url({"url": local_path}, max_size=1536)
+    return data_url if data_url.startswith("data:") else ""
+
+def responses_no_image_detail(data) -> str:
+    if not isinstance(data, dict):
+        return ""
+    details = []
+    error = data.get("error")
+    if isinstance(error, dict):
+        msg = error.get("message") or error.get("detail") or error.get("code")
+        if msg:
+            details.append(str(msg))
+    output_text = data.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        details.append(output_text.strip()[:300])
+    output = data.get("output")
+    if isinstance(output, list):
+        for item in output:
+            if not isinstance(item, dict) or item.get("type") != "image_generation_call":
+                continue
+            status = item.get("status")
+            if status:
+                details.append(f"image_generation_call.status={status}")
+            item_error = item.get("error")
+            if isinstance(item_error, dict):
+                msg = item_error.get("message") or item_error.get("detail") or item_error.get("code")
+                if msg:
+                    details.append(str(msg))
+            elif isinstance(item_error, str) and item_error.strip():
+                details.append(item_error.strip())
+    joined = "；".join(dict.fromkeys(details))
+    return f"RS / Responses 没有返回图片数据{f'：{joined}' if joined else ''}"
+
+def responses_output_text_image(raw):
+    """兜底解析：部分 RS 中转不返回标准 image_generation_call，而是把生图结果
+    以 output_text 里的 markdown 图片链接（![...](url)）或裸图片 URL 返回。"""
+    texts = []
+    def collect(value, depth=0):
+        if depth > 6 or len(texts) > 40:
+            return
+        if isinstance(value, str):
+            if value.strip():
+                texts.append(value)
+            return
+        if isinstance(value, list):
+            for item in value:
+                collect(item, depth + 1)
+            return
+        if isinstance(value, dict):
+            for key in ("output", "content", "text", "output_text", "message", "response"):
+                if key in value:
+                    collect(value[key], depth + 1)
+    collect(raw)
+    for text in texts:
+        match = re.search(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", text)
+        if match:
+            return {"type": "url", "value": match.group(1)}
+        match = re.search(r"https?://[^\s)\"'<>]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s)\"'<>]*)?", text, re.I)
+        if match:
+            return {"type": "url", "value": match.group(0)}
+    return None
+
+def _responses_wrap(url, status_code, payload):
+    return httpx.Response(
+        status_code,
+        headers={"content-type": "application/json"},
+        content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        request=httpx.Request("POST", url),
+    )
+
+RESPONSES_REJECT_STATUSES = {400, 404, 405, 415, 422}
+RESPONSES_POLL_INTERVAL = 5.0
+RESPONSES_POLL_MAX_SECONDS = 1500.0
+
+async def post_openai_responses(client, url, headers, body):
+    """RS / Responses 请求。图片编辑经常超过 120 秒，非流式请求会被中转前面的
+    Cloudflare 读超时掐断（Error 524）。策略按可靠性排序：
+    1) background:true 后台任务 + 轮询 GET /v1/responses/{id}（每个请求都秒回，彻底绕开超时）；
+    2) 后台模式被拒（4xx 参数类错误）→ SSE 流式；
+    3) 流式也被拒 → 非流式直接请求。
+    5xx/超时一律不自动重试，避免上游已开始生成后重复扣费。"""
+    bg_body = dict(body)
+    bg_body["background"] = True
+    try:
+        resp = await client.post(url, headers=headers, json=bg_body)
+    except httpx.HTTPError as e:
+        print(f"RS background 请求传输失败，改走流式：{e}")
+        return await post_openai_responses_stream(client, url, headers, body)
+    if resp.status_code in RESPONSES_REJECT_STATUSES:
+        print(f"RS background 模式被拒（{resp.status_code}），改走流式：{resp.text[:200]}")
+        return await post_openai_responses_stream(client, url, headers, body)
+    if resp.status_code >= 400:
+        if resp.status_code == 524:
+            return _responses_wrap(url, 502, {"error": {"message": (
+                "中转在 background 模式下仍然 524 超时：该渠道对 /v1/responses 的 background/stream 都不透传，"
+                "无法完成超过 120 秒的图片编辑。请换支持 Responses 透传的渠道。上游原文："
+                f"{resp.text[:300]}"
+            )}})
+        return resp
+    try:
+        data = resp.json()
+    except ValueError:
+        return resp
+    status = str((data or {}).get("status") or "").lower()
+    rid = str((data or {}).get("id") or "").strip()
+    if status not in {"queued", "in_progress", "processing", "pending", "running"} or not rid:
+        return resp  # 中转忽略 background 直接同步返回了结果（或未知结构），交给下游解析
+    # 轮询后台任务
+    retrieve_url = f"{url.rstrip('/')}/{urllib.parse.quote(rid)}"
+    deadline = time.monotonic() + RESPONSES_POLL_MAX_SECONDS
+    transient_failures = 0
+    while time.monotonic() < deadline:
+        await asyncio.sleep(RESPONSES_POLL_INTERVAL)
+        try:
+            poll = await client.get(retrieve_url, headers=headers)
+        except httpx.HTTPError as e:
+            transient_failures += 1
+            if transient_failures > 5:
+                return _responses_wrap(url, 502, {"error": {"message": f"RS 后台任务轮询连续失败：{e}（任务 id={rid}）"}})
+            continue
+        if poll.status_code >= 400:
+            transient_failures += 1
+            if transient_failures > 5:
+                return _responses_wrap(url, 502, {"error": {"message": f"RS 后台任务轮询失败（{poll.status_code}）：{poll.text[:200]}（任务 id={rid}）"}})
+            continue
+        transient_failures = 0
+        try:
+            data = poll.json()
+        except ValueError:
+            continue
+        status = str((data or {}).get("status") or "").lower()
+        if status == "completed":
+            return _responses_wrap(url, 200, data)
+        if status in {"failed", "cancelled", "incomplete"}:
+            return _responses_wrap(url, 502, data)
+    return _responses_wrap(url, 502, {"error": {"message": f"RS 后台任务超过 {int(RESPONSES_POLL_MAX_SECONDS)}s 仍未完成（任务 id={rid}）"}})
+
+async def post_openai_responses_stream(client, url, headers, body):
+    """RS / Responses 的 SSE 流式请求：流式从一开始就持续有事件字节返回，
+    不会触发中转的 Cloudflare 120s 读超时。收到 response.completed 后
+    把完整 response 对象包装成普通 httpx.Response，下游解析逻辑不变。"""
+    request = httpx.Request("POST", url)
+
+    def wrap(status_code, payload):
+        return _responses_wrap(url, status_code, payload)
+
+    stream_body = dict(body)
+    stream_body["stream"] = True
+    try:
+        async with client.stream("POST", url, headers=headers, json=stream_body) as resp:
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if resp.status_code >= 400 or "text/event-stream" not in ctype:
+                content = await resp.aread()
+                # 个别中转不支持 responses 流式（对 stream 参数直接报错）→ 回退一次非流式。
+                # 仅对“请求被拒绝”类状态码回退，5xx/超时不重试，避免上游已开始生成后重复扣费。
+                if resp.status_code in {400, 404, 405, 415, 422}:
+                    print(f"RS 流式请求被拒（{resp.status_code}），回退非流式：{content[:200]!r}")
+                    return await client.post(url, headers=headers, json=body)
+                return httpx.Response(resp.status_code, headers=resp.headers, content=content, request=request)
+            completed = None
+            error_payload = None
+            stream_images = []
+            stream_seen_images = set()
+
+            def remember_stream_image(image):
+                if not isinstance(image, dict):
+                    return
+                value = image.get("value")
+                if not value:
+                    return
+                key = (image.get("type") or "url", value)
+                if key in stream_seen_images:
+                    return
+                stream_seen_images.add(key)
+                stream_images.append(image)
+
+            def remember_stream_images_from(value):
+                try:
+                    for image in extract_images(value):
+                        remember_stream_image(image)
+                except HTTPException:
+                    pass
+
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if not chunk or chunk == "[DONE]":
+                    continue
+                try:
+                    event = json.loads(chunk)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                etype = str(event.get("type") or "")
+                if etype in {"response.completed", "response.incomplete"} and isinstance(event.get("response"), dict):
+                    completed = event["response"]
+                elif etype == "response.failed":
+                    failed = event.get("response")
+                    error_payload = failed if isinstance(failed, dict) else {"error": {"message": "response.failed"}}
+                elif etype == "error":
+                    message = event.get("message") or event.get("error") or chunk[:300]
+                    error_payload = {"error": {"message": str(message)}}
+                if isinstance(event.get("item"), dict):
+                    item = event["item"]
+                    if item.get("type") not in {"input_image", "input_text"}:
+                        remember_stream_images_from(item)
+                for key in ("partial_image_b64", "image_b64", "b64_json"):
+                    image = image_payload_from_string(event.get(key), assume_b64=True)
+                    if image:
+                        remember_stream_image(image)
+                for key in ("result", "image", "image_url"):
+                    image = image_payload_from_string(event.get(key))
+                    if image:
+                        remember_stream_image(image)
+            if completed is not None and stream_images:
+                try:
+                    has_completed_image = bool(extract_images(completed))
+                except HTTPException:
+                    has_completed_image = False
+                if not has_completed_image:
+                    completed = dict(completed)
+                    completed["output"] = list(completed.get("output") or [])
+                    for image in stream_images:
+                        if image.get("type") == "b64":
+                            completed["output"].append({
+                                "type": "image_generation_call",
+                                "status": "completed",
+                                "result": image.get("value"),
+                                "mime_type": image.get("mime_type") or "image/png",
+                            })
+                        else:
+                            completed["output"].append({"type": "image", "image_url": image.get("value")})
+            if completed is None and error_payload is None and stream_images:
+                # 流被提前掐断但已收到图片事件：用最后一张图片兜底。
+                image = stream_images[-1]
+                if image.get("type") == "b64":
+                    completed = {"output": [{"type": "image_generation_call", "status": "completed", "result": image.get("value"), "mime_type": image.get("mime_type") or "image/png"}]}
+                else:
+                    completed = {"output": [{"type": "image", "image_url": image.get("value")}]}
+            if completed is not None:
+                return wrap(200, completed)
+            return wrap(502, error_payload or {"error": {"message": "RS 流式响应结束但没有 response.completed 事件"}})
+    except httpx.HTTPError as e:
+        print(f"RS 流式请求传输失败，回退非流式：{e}")
+        return await client.post(url, headers=headers, json=body)
+
 def provider_protocol(provider):
     return str((provider or {}).get("protocol") or "openai").strip().lower()
 
@@ -3579,6 +4705,17 @@ def normalize_model_protocols(value):
             if name and proto in PER_MODEL_PROTOCOL_OPTIONS:
                 out[name] = proto
     return out
+
+def normalize_model_name_map(value):
+    """规整 {模型ID: 展示名}，只保存真正有意义的显示标签。"""
+    normalized = {}
+    if isinstance(value, dict):
+        for raw_model, raw_label in value.items():
+            model = str(raw_model or "").strip()
+            label = re.sub(r"\s+", " ", str(raw_label or "").strip())[:160]
+            if model and label and label != model:
+                normalized[model] = label
+    return normalized
 
 def effective_protocol(provider, model=""):
     """返回某模型实际生效的协议：优先单模型覆盖，否则用平台全局协议。"""
@@ -3615,6 +4752,127 @@ def effective_image_request_mode(provider, model=""):
 def is_gemini_provider(provider):
     return provider_protocol(provider) == "gemini"
 
+def is_tudou_provider(provider):
+    if not isinstance(provider, dict):
+        return False
+    return str(provider.get("id") or "").strip().lower() == "tudou" or is_tudou_base_url(provider.get("base_url") or "")
+
+def is_tudou_async_image_mode(provider, model=""):
+    return (
+        normalize_image_request_mode((provider or {}).get("image_request_mode")) == "tudou-async"
+        and (not model or is_tudou_async_image_model(model))
+    )
+
+def is_tudou_async_image_model(model):
+    return str(model or "").strip().lower().startswith("gpt-image-2")
+
+def tudou_image_model_for_request(model):
+    """Keep older canvases working after Tudou retired the unsuffixed GPT Image 2 model."""
+    value = str(model or "").strip()
+    return "gpt-image-2-1k" if value.lower() == "gpt-image-2" else value
+
+def tudou_async_resolution(model, resolution, size=""):
+    requested = str(resolution or "").strip().lower()
+    if requested in {"1k", "2k", "4k"}:
+        return requested
+    model_name = str(model or "").strip().lower()
+    for value in ("4k", "2k", "1k"):
+        if model_name.endswith(f"-{value}"):
+            return value
+    width, height = parse_size_pair(size)
+    edge = max(width or 0, height or 0)
+    pixels = (width or 0) * (height or 0)
+    if edge >= 2800 or pixels >= 7_000_000:
+        return "4k"
+    if edge >= 1600 or pixels >= 2_000_000:
+        return "2k"
+    return "1k"
+
+def tudou_async_size(size, aspect_ratio=""):
+    ratio = str(aspect_ratio or "").strip()
+    if re.fullmatch(r"\d+\s*:\s*\d+", ratio):
+        return ratio.replace(" ", "")
+    value = str(size or "").strip().lower().replace("*", "x")
+    if re.fullmatch(r"\d{2,5}x\d{2,5}", value):
+        return value
+    return "1:1"
+
+def tudou_png_or_jpeg_data_url(value):
+    text = str(value or "").strip()
+    if re.match(r"^data:image/(?:png|jpe?g);base64,", text, re.I):
+        return text
+    if not text.startswith("data:image/"):
+        return text
+    header, sep, encoded = text.partition(",")
+    if not sep or not encoded:
+        return text
+    try:
+        raw = base64.b64decode(encoded, validate=False)
+        with Image.open(BytesIO(raw)) as img:
+            img.load()
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA", "P"):
+                fmt, mime = "PNG", "image/png"
+                converted = img.convert("RGBA")
+            else:
+                fmt, mime = "JPEG", "image/jpeg"
+                converted = img.convert("RGB")
+            buf = BytesIO()
+            converted.save(buf, format=fmt, quality=90 if fmt == "JPEG" else None)
+        return f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+    except Exception:
+        return text
+
+async def tudou_async_reference_images(reference_images):
+    images = []
+    for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
+        value = str((ref or {}).get("url") or "").strip()
+        if value.startswith(("http://", "https://")):
+            images.append(value)
+            continue
+        if value.startswith("data:image/"):
+            images.append(tudou_png_or_jpeg_data_url(value))
+            continue
+        data_url = reference_to_data_url(ref, max_size=1536)
+        if data_url and data_url.startswith("data:image/"):
+            images.append(tudou_png_or_jpeg_data_url(data_url))
+    return images
+
+async def generate_tudou_async_image(prompt, size, quality, model, reference_images, provider, aspect_ratio="", resolution=""):
+    """Tudou's GPT-Image-2 async route, isolated from generic OpenAI image calls."""
+    base_url = str((provider or {}).get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider.get('id') or '土豆'} 未配置 Base URL")
+    body = {
+        "model": "gpt-image-2-all",
+        "prompt": str(prompt or "").strip(),
+        "size": tudou_async_size(size, aspect_ratio),
+        "resolution": tudou_async_resolution(model, resolution, size),
+        "quality": str(quality or "").strip().lower() if str(quality or "").strip().lower() in {"low", "medium", "high"} else "medium",
+    }
+    images = await tudou_async_reference_images(reference_images)
+    if images:
+        body["images"] = images
+    endpoint = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/images/generations/async")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=180.0, write=120.0, pool=20.0)) as client:
+        response = await client.post(endpoint, headers=api_headers(provider=provider, model=body["model"]), json=body)
+        response.raise_for_status()
+        raw = response.json()
+        task_id = extract_task_id(raw) if isinstance(raw, dict) else None
+        if not task_id:
+            try:
+                return extract_image(raw), raw
+            except HTTPException as exc:
+                raise HTTPException(status_code=502, detail=f"土豆异步生图未返回 task_id：{str(raw)[:500]}") from exc
+        result = await wait_for_image_task(client, task_id, provider)
+        return extract_image(result), result
+
+def is_tudou_grok_image_model(model):
+    return str(model or "").strip().lower().startswith("grok-imagine-image")
+
+def is_tudou_grok_video_model(model):
+    return str(model or "").strip().lower().startswith("grok-imagine-video")
+
 def is_volcengine_provider(provider):
     return provider_protocol(provider) == "volcengine"
 
@@ -3624,11 +4882,930 @@ def is_runninghub_provider(provider):
 def is_jimeng_provider(provider):
     return provider_protocol(provider) == "jimeng" or str((provider or {}).get("id") or "").strip().lower() == "jimeng"
 
+def is_codex_provider(provider):
+    return provider_protocol(provider) == "codex"
+
+def is_gemini_cli_provider(provider):
+    return provider_protocol(provider) == "gemini-cli"
+
+def codex_env_value(key):
+    return os.getenv(key, "") or read_api_env_value(key)
+
+def codex_cli_executable():
+    configured = str(codex_env_value("CODEX_BIN") or "").strip()
+    if configured:
+        return configured
+    return shutil.which("codex") or shutil.which("codex.exe") or shutil.which("codex.cmd") or ""
+
+def codex_timeout(default=CODEX_DEFAULT_TIMEOUT):
+    try:
+        return max(30, min(3600, int(os.getenv("CODEX_CLI_TIMEOUT", str(default)) or default)))
+    except Exception:
+        return default
+
+def codex_model_for_exec(model="", fallback=""):
+    value = str(model or fallback or "").strip()
+    low = value.lower()
+    if not value or low.startswith("$imagegen") or low.startswith("gpt-image"):
+        return ""
+    return value
+
+def codex_decode_output(stdout, stderr):
+    out_text = (stdout or b"").decode("utf-8", errors="replace").strip()
+    err_text = (stderr or b"").decode("utf-8", errors="replace").strip()
+    return out_text, err_text
+
+async def run_codex_cli(prompt, model="", image_paths=None, timeout=None, output_last_message=True):
+    exe = codex_cli_executable()
+    if not exe:
+        raise HTTPException(status_code=400, detail="未找到 OpenAI Codex CLI。请先运行 CLI/windows/openai/install_openai_codex_cli.bat，并完成 codex 登录。")
+    image_paths = [str(path) for path in (image_paths or []) if path and os.path.isfile(str(path))]
+    last_path = ""
+    args = [
+        exe,
+        "exec",
+        "--cd",
+        BASE_DIR,
+        "--sandbox",
+        "workspace-write",
+        "--skip-git-repo-check",
+    ]
+    exec_model = codex_model_for_exec(model)
+    if exec_model:
+        args.extend(["--model", exec_model])
+    for path in image_paths:
+        args.extend(["--image", path])
+    if output_last_message:
+        fd, last_path = tempfile.mkstemp(prefix="codex_last_", suffix=".txt", dir=OUTPUT_OUTPUT_DIR)
+        os.close(fd)
+        args.extend(["--output-last-message", last_path])
+    args.append("-")
+    prompt_bytes = str(prompt or "").encode("utf-8")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=BASE_DIR,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(input=prompt_bytes), timeout=timeout or codex_timeout())
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="OpenAI Codex CLI 执行超时。可设置 CODEX_CLI_TIMEOUT 增大等待时间。") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=f"未找到 OpenAI Codex CLI：{exe}") from exc
+    out_text, err_text = codex_decode_output(stdout, stderr)
+    last_text = ""
+    if last_path and os.path.exists(last_path):
+        try:
+            with open(last_path, "r", encoding="utf-8-sig") as f:
+                last_text = f.read().strip()
+        except Exception:
+            last_text = ""
+        try:
+            os.remove(last_path)
+        except Exception:
+            pass
+    if proc.returncode != 0:
+        message = err_text or out_text or last_text or f"exit={proc.returncode}"
+        raise HTTPException(status_code=502, detail=f"OpenAI Codex CLI 调用失败：{message[:1200]}")
+    return {"text": last_text or out_text, "_stdout": out_text, "_stderr": err_text}
+
+def codex_output_image_files(since_time=0):
+    exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+    root = os.path.abspath(OUTPUT_OUTPUT_DIR)
+    files = []
+    try:
+        for name in os.listdir(root):
+            path = os.path.join(root, name)
+            if not os.path.isfile(path):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in exts:
+                continue
+            mtime = os.path.getmtime(path)
+            if mtime + 1 < float(since_time or 0):
+                continue
+            files.append((mtime, path))
+    except Exception:
+        return []
+    return [path for _mtime, path in sorted(files, reverse=True)]
+
+def codex_output_url_from_path(path):
+    path = os.path.abspath(str(path or ""))
+    root = os.path.abspath(OUTPUT_OUTPUT_DIR)
+    try:
+        if os.path.commonpath([root, path]) == root:
+            return output_url_for(os.path.basename(path), "output")
+    except Exception:
+        return ""
+    return ""
+
+def gpt_image_2_skill_executable():
+    configured = str(codex_env_value("GPT_IMAGE_2_SKILL_BIN") or "").strip()
+    if configured:
+        return configured
+    return (
+        shutil.which("gpt-image-2-skill")
+        or shutil.which("gpt-image-2-skill.exe")
+        or shutil.which("gpt-image-2-skill.cmd")
+        or ""
+    )
+
+def gpt_image_2_skill_auth_file():
+    configured = str(codex_env_value("GPT_IMAGE_2_SKILL_AUTH_FILE") or codex_env_value("CODEX_AUTH_FILE") or "").strip()
+    if configured:
+        return configured
+    project_auth = os.path.join(BASE_DIR, "API", "openai-gpt-account-auth.json")
+    user_profile = os.getenv("USERPROFILE", "").strip()
+    candidates = [
+        project_auth,
+        os.path.join(user_profile, ".codex", "auth.json") if user_profile else "",
+        os.path.join(os.path.expanduser("~"), ".codex", "auth.json"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return candidates[0] if candidates and candidates[0] else ""
+
+def gpt_image_2_skill_auth_json(auth_file=""):
+    path = str(auth_file or "").strip()
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def gpt_image_2_skill_access_token(auth_data):
+    if not isinstance(auth_data, dict):
+        return ""
+    for key in ("access_token", "accessToken"):
+        value = str(auth_data.get(key) or "").strip()
+        if value:
+            return value
+    tokens = auth_data.get("tokens")
+    if isinstance(tokens, dict):
+        for key in ("access_token", "accessToken"):
+            value = str(tokens.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+def gpt_image_2_skill_api_key(auth_data=None):
+    for key in ("GPT_IMAGE_2_SKILL_API_KEY", "OPENAI_API_KEY"):
+        value = str(codex_env_value(key) or "").strip()
+        if value:
+            return value
+    if isinstance(auth_data, dict):
+        value = str(auth_data.get("OPENAI_API_KEY") or auth_data.get("api_key") or auth_data.get("apiKey") or "").strip()
+        if value:
+            return value
+    user_profile = os.getenv("USERPROFILE", "").strip()
+    user_auth = os.path.join(user_profile, ".codex", "auth.json") if user_profile else ""
+    if user_auth:
+        user_data = gpt_image_2_skill_auth_json(user_auth)
+        value = str(user_data.get("OPENAI_API_KEY") or user_data.get("api_key") or user_data.get("apiKey") or "").strip()
+        if value:
+            return value
+    return ""
+
+def gpt_image_2_skill_provider_args(auth_file=""):
+    auth_data = gpt_image_2_skill_auth_json(auth_file)
+    if gpt_image_2_skill_access_token(auth_data):
+        return ["--provider", "codex", "--auth-file", auth_file] if auth_file else ["--provider", "codex"], "codex"
+    api_key = gpt_image_2_skill_api_key(auth_data)
+    if api_key:
+        return ["--provider", "openai", "--api-key", api_key], "openai"
+    return (["--provider", "codex", "--auth-file", auth_file] if auth_file else ["--provider", "codex"]), "codex"
+
+def gpt_image_2_skill_model_arg(model="", provider="openai"):
+    value = str(model or "").strip()
+    low = value.lower()
+    provider = str(provider or "").strip().lower()
+    if provider == "codex":
+        if not value or low.startswith("$imagegen") or low.startswith("gpt-image"):
+            return "gpt-5.4"
+        return value
+    if not value or low.startswith("$imagegen"):
+        return "gpt-image-2"
+    return value
+
+def gpt_image_2_skill_size_arg(size="", model="", prompt="", provider="openai"):
+    text = " ".join([str(size or ""), str(model or ""), str(prompt or "")]).lower()
+    size_text = str(size or "").strip()
+    if str(provider or "").strip().lower() == "codex":
+        if "1k" in text or "1024" in text:
+            return "1K"
+        if "2k" in text or "2048" in text:
+            return "2K"
+        if "4k" in text or "3840" in text:
+            return "4K"
+        width, height = parse_size_pair(size_text)
+        if 0 < max(width, height) < 1800:
+            return "1K"
+        if 1800 <= max(width, height) < 3000:
+            return "2K"
+        return "4K"
+    match = re.search(r"(\d{3,5})\s*[x×*]\s*(\d{3,5})", size_text, flags=re.I)
+    if match:
+        width = int(match.group(1))
+        height = int(match.group(2))
+        if width > 0 and height > 0:
+            return normalize_gpt_image_2_size(f"{width}x{height}")
+    ratio_match = re.fullmatch(r"\s*(\d{1,2})\s*:\s*(\d{1,2})\s*", size_text)
+    if ratio_match:
+        ratio = f"{int(ratio_match.group(1))}:{int(ratio_match.group(2))}"
+        options = CHAT_RATIO_SIZE_OPTIONS.get(ratio)
+        if options:
+            if "4k" in text or "3840" in text:
+                return options[-1]
+            if "1k" in text or "1024" in text:
+                return options[0]
+            return options[1] if len(options) > 1 else options[0]
+    if "4k" in text or "3840" in text:
+        return "4K"
+    if "1k" in text or "1024" in text:
+        return "1K"
+    return "2K"
+
+def gpt_image_2_skill_prompt_arg(prompt="", size="", provider="openai"):
+    prompt_text = str(prompt or "").strip()
+    if str(provider or "").strip().lower() != "codex":
+        return prompt_text
+    size_arg = gpt_image_2_skill_size_arg(size, "", prompt, provider)
+    size_text = str(size or "").strip()
+    width, height = parse_size_pair(size_text)
+    ratio_text = ""
+    if width and height:
+        divisor = math.gcd(width, height) or 1
+        ratio_text = f"{width // divisor}:{height // divisor}"
+    else:
+        ratio_match = re.fullmatch(r"\s*(\d{1,2})\s*:\s*(\d{1,2})\s*", size_text)
+        if ratio_match:
+            width = int(ratio_match.group(1))
+            height = int(ratio_match.group(2))
+            ratio_text = f"{width}:{height}"
+    if not ratio_text:
+        return f"{prompt_text} 画质要求：目标输出 {size_arg} 高分辨率图片。 Image quality requirement: output a {size_arg} high-resolution image."
+    orientation_zh = "横版/宽幅" if width > height else ("竖版/长幅" if height > width else "正方形")
+    orientation_en = "landscape/wide" if width > height else ("portrait/tall" if height > width else "square")
+    return (
+        f"{prompt_text} "
+        f"画质要求：目标输出 {size_arg} 高分辨率图片。"
+        f"画幅要求：必须生成 {orientation_zh} 图片，宽高比 {ratio_text}。"
+        f"请不要交换宽高，不要输出反向比例。"
+        f" Image quality requirement: output a {size_arg} high-resolution image."
+        f" Canvas requirement: generate a {orientation_en} image with aspect ratio {ratio_text}; "
+        "do not swap width and height."
+    )
+
+def parse_gpt_image_2_skill_output(stdout_text="", stderr_text=""):
+    items = []
+    for line in (stdout_text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            items.append(json.loads(line))
+        except Exception:
+            continue
+    if not items and stdout_text:
+        try:
+            parsed = json.loads(stdout_text)
+            items = parsed if isinstance(parsed, list) else [parsed]
+        except Exception:
+            pass
+    paths = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        candidates = [
+            item.get("path"),
+            item.get("file"),
+            item.get("output"),
+            item.get("out"),
+            item.get("url"),
+        ]
+        for image in item.get("images") or []:
+            if isinstance(image, dict):
+                candidates.extend([image.get("path"), image.get("file"), image.get("url")])
+            else:
+                candidates.append(image)
+        for candidate in candidates:
+            value = str(candidate or "").strip()
+            if value:
+                paths.append(value)
+    text = stdout_text or stderr_text or ""
+    pattern = r"([A-Za-z]:\\[^\r\n\"'<>]+\.(?:png|jpe?g|webp|gif)|/[^\r\n\"'<>]+\.(?:png|jpe?g|webp|gif))"
+    paths.extend(re.findall(pattern, text, flags=re.I))
+    return items, paths
+
+def gpt_image_2_skill_failure_message(stdout_text="", stderr_text="", returncode=0):
+    combined = "\n".join([str(stdout_text or "").strip(), str(stderr_text or "").strip()]).strip()
+    if not combined:
+        return f"exit={returncode}"
+    objects = []
+    plain_lines = []
+    for line in combined.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            objects.append(json.loads(line))
+        except Exception:
+            plain_lines.append(line)
+    if not objects:
+        try:
+            parsed = json.loads(combined)
+            objects = parsed if isinstance(parsed, list) else [parsed]
+            plain_lines = []
+        except Exception:
+            pass
+    messages = []
+    progress = []
+    for item in objects:
+        if not isinstance(item, dict):
+            continue
+        error = item.get("error")
+        if isinstance(error, dict):
+            msg = error.get("message") or error.get("detail") or error.get("code")
+            if msg:
+                messages.append(str(msg))
+        elif isinstance(error, str) and error.strip():
+            messages.append(error.strip())
+        if item.get("ok") is False:
+            msg = item.get("message") or item.get("detail")
+            if msg:
+                messages.append(str(msg))
+        data = item.get("data")
+        if isinstance(data, dict):
+            msg = data.get("error") or data.get("message") or data.get("status")
+            event_type = str(item.get("type") or data.get("phase") or "").strip()
+            if msg and event_type not in {"request.started", "request_started"}:
+                progress.append(f"{event_type}: {msg}" if event_type else str(msg))
+    if messages:
+        return "；".join(dict.fromkeys(messages))[:1600]
+    if plain_lines:
+        return "\n".join(plain_lines)[:1600]
+    if progress:
+        return ("只收到了进度事件，没有收到最终错误详情：" + "；".join(dict.fromkeys(progress)))[:1600]
+    return combined[:1600]
+
+def codex_postprocess_image_to_requested_size(path="", requested_size="", provider=""):
+    provider_text = str(provider or "").strip().lower()
+    if provider_text not in {"codex", "gemini-cli"}:
+        return ""
+    width, height = parse_size_pair(requested_size)
+    if not width or not height or not path or not os.path.isfile(path):
+        return ""
+    try:
+        with Image.open(path) as img:
+            img.load()
+            if img.width == width and img.height == height:
+                return ""
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            oriented = ImageOps.exif_transpose(img)
+            converted = oriented.convert("RGBA") if oriented.mode in ("RGBA", "LA", "P") else oriented.convert("RGB")
+            resized = ImageOps.fit(converted, (width, height), method=resample, centering=(0.5, 0.5))
+            base, _ext = os.path.splitext(path)
+            upscaled_path = f"{base}_upscaled_{width}x{height}.png"
+            resized.save(upscaled_path, format="PNG")
+            return upscaled_path
+    except Exception as exc:
+        label = "Gemini CLI" if provider_text == "gemini-cli" else "Codex GPT Image 2"
+        print(f"{label} 图片尺寸后处理失败：{exc}")
+        return ""
+
+async def generate_codex_provider_image_via_gpt_image_2_skill(prompt, size, model, ref_paths=None):
+    exe = gpt_image_2_skill_executable()
+    if not exe:
+        return None
+    ref_paths = [str(path) for path in (ref_paths or []) if path and os.path.isfile(str(path))]
+    auth_file = gpt_image_2_skill_auth_file()
+    auth_data = gpt_image_2_skill_auth_json(auth_file)
+    provider_args, tool_provider = gpt_image_2_skill_provider_args(auth_file)
+    attempts = [(provider_args, tool_provider)]
+    fallback_api_key = gpt_image_2_skill_api_key(auth_data)
+    if tool_provider == "codex" and fallback_api_key:
+        attempts.append((["--provider", "openai", "--api-key", fallback_api_key], "openai"))
+    last_message = ""
+    for attempt_index, (attempt_provider_args, attempt_provider) in enumerate(attempts):
+        out_path = os.path.join(OUTPUT_OUTPUT_DIR, f"gpt_image_2_{uuid.uuid4().hex}.png")
+        mode = "edit" if ref_paths else "generate"
+        args = [
+            exe,
+            "--json",
+        ]
+        args.extend(attempt_provider_args)
+        args.extend([
+            "images",
+            mode,
+            "--prompt",
+            gpt_image_2_skill_prompt_arg(prompt, size, attempt_provider),
+            "--out",
+            out_path,
+            "--model",
+            gpt_image_2_skill_model_arg(model, attempt_provider),
+            "--format",
+            "png",
+            "--size",
+            gpt_image_2_skill_size_arg(size, model, prompt, attempt_provider),
+            "--quality",
+            "high",
+        ])
+        for path in ref_paths:
+            args.extend(["--ref-image", path])
+        if ref_paths and attempt_provider == "openai":
+            args.extend(["--input-fidelity", "high"])
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=BASE_DIR,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=codex_timeout())
+        except asyncio.TimeoutError as exc:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise HTTPException(status_code=504, detail="GPT Image 2 Skill 执行超时。可设置 CODEX_CLI_TIMEOUT 增大等待时间。") from exc
+        except FileNotFoundError:
+            return None
+        out_text, err_text = codex_decode_output(stdout, stderr)
+        if proc.returncode != 0:
+            message = gpt_image_2_skill_failure_message(out_text, err_text, proc.returncode)
+            last_message = f"{attempt_provider}: {message}"
+            auth_failed = bool(re.search(r"\b401\b|unauthori[sz]ed|access[_ -]?token|api[_ -]?key", message, re.I))
+            if attempt_provider == "codex" and attempt_index + 1 < len(attempts) and auth_failed:
+                continue
+            if auth_failed:
+                return None
+            raise HTTPException(status_code=502, detail=f"GPT Image 2 Skill 调用失败：{last_message[:1200]}")
+        parsed, reported_paths = parse_gpt_image_2_skill_output(out_text, err_text)
+        candidate_paths = []
+        if os.path.isfile(out_path):
+            candidate_paths.append(out_path)
+        candidate_paths.extend([path for path in reported_paths if path and os.path.isfile(path)])
+        urls = []
+        for path in candidate_paths:
+            processed_path = codex_postprocess_image_to_requested_size(path, size, attempt_provider)
+            url = codex_output_url_from_path(processed_path or path)
+            if url:
+                urls.append(url)
+        if not urls:
+            status_text = (out_text or err_text or "")[:1200]
+            raise HTTPException(status_code=502, detail=f"GPT Image 2 Skill 已返回，但没有在输出目录发现图片：{status_text}")
+        return {"type": "url", "value": urls[0]}, {
+            "images": urls,
+            "text": out_text,
+            "provider": "codex",
+            "tool": "gpt-image-2-skill",
+            "tool_provider": attempt_provider,
+            "raw": parsed or {"stdout": out_text, "stderr": err_text},
+        }
+    raise HTTPException(status_code=502, detail=f"GPT Image 2 Skill 调用失败：{last_message[:1200]}")
+
+async def codex_prepare_local_media(ref_url):
+    text = str(ref_url or "").strip()
+    if not text:
+        return "", []
+    if text.startswith(("/output/", "/assets/")):
+        path = output_file_from_url(text)
+        if path:
+            return path, []
+        raise HTTPException(status_code=404, detail=f"OpenAI CLI 参考素材不存在：{text}")
+    if text.startswith("file://"):
+        path = urllib.parse.unquote(urllib.parse.urlparse(text).path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", path):
+            path = path[1:]
+        if os.path.isfile(path):
+            return path, []
+    if os.path.isfile(text):
+        return text, []
+    temp_paths = []
+    suffix = ".png"
+    if text.startswith("data:"):
+        if ";base64," not in text:
+            raise HTTPException(status_code=400, detail="OpenAI CLI 参考素材 data URL 缺少 base64 数据")
+        header, encoded = text.split(";base64,", 1)
+        mime = header.split(":", 1)[1].split(";", 1)[0] if ":" in header else ""
+        suffix = mimetypes.guess_extension(mime) or suffix
+        fd, path = tempfile.mkstemp(prefix="codex_ref_", suffix=suffix)
+        with os.fdopen(fd, "wb") as f:
+            f.write(base64.b64decode(encoded))
+        temp_paths.append(path)
+        return path, temp_paths
+    if text.startswith(("http://", "https://")):
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0), follow_redirects=True) as client:
+            response = await client.get(text)
+            response.raise_for_status()
+            clean_path = urllib.parse.urlparse(text).path
+            suffix = os.path.splitext(clean_path)[1] or mimetypes.guess_extension(response.headers.get("content-type", "")) or suffix
+            fd, path = tempfile.mkstemp(prefix="codex_ref_", suffix=suffix)
+            with os.fdopen(fd, "wb") as f:
+                f.write(response.content)
+            temp_paths.append(path)
+            return path, temp_paths
+    raise HTTPException(status_code=400, detail=f"OpenAI CLI 无法读取参考素材：{text[:120]}")
+
+async def codex_reference_paths(reference_images=None):
+    paths = []
+    temp_paths = []
+    try:
+        for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
+            url = ref.get("url") if isinstance(ref, dict) else getattr(ref, "url", "")
+            if not url:
+                continue
+            path, created = await codex_prepare_local_media(url)
+            if path:
+                paths.append(path)
+            temp_paths.extend(created)
+        return paths, temp_paths
+    except Exception:
+        for path in temp_paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+        raise
+
+def codex_models_payload(raw=None):
+    all_models = [*CODEX_DEFAULT_IMAGE_MODELS, *CODEX_DEFAULT_CHAT_MODELS]
+    return {
+        "ok": True,
+        "protocol": "codex",
+        "status": 200,
+        "message": "OpenAI Codex CLI 可用，模型列表来自本机 CLI 默认配置。",
+        "model_count": len(all_models),
+        "total": len(all_models),
+        "image_models": CODEX_DEFAULT_IMAGE_MODELS,
+        "chat_models": CODEX_DEFAULT_CHAT_MODELS,
+        "video_models": [],
+        "all": all_models,
+        "raw": raw or {},
+    }
+
+async def generate_codex_provider_image(prompt, size, model, reference_images=None, provider=None):
+    ref_paths, temp_paths = await codex_reference_paths(reference_images)
+    try:
+        skill_result = await generate_codex_provider_image_via_gpt_image_2_skill(prompt, size, model, ref_paths)
+        if skill_result:
+            return skill_result
+        raise HTTPException(status_code=400, detail="未找到 GPT Image 2 helper，OpenAI CLI 生图已禁用 $imagegen 回退。请先安装 gpt-image-2-skill 后再生成图片。")
+    finally:
+        for path in temp_paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
+def codex_chat_prompt(payload, history_messages=None):
+    parts = []
+    system_prompt = str(getattr(payload, "system_prompt", "") or "").strip()
+    if system_prompt:
+        parts.append(f"系统要求：\n{system_prompt}")
+    for item in (history_messages or [])[-MAX_HISTORY_MESSAGES:]:
+        role = str(item.get("role") or "").strip()
+        content = item.get("content")
+        if role in {"user", "assistant"} and content:
+            label = "用户" if role == "user" else "助手"
+            parts.append(f"{label}：\n{content}")
+    message = str(getattr(payload, "message", "") or "").strip()
+    parts.append(f"用户：\n{message}")
+    parts.append("请直接回答用户，输出纯文本，不要修改项目文件。")
+    return "\n\n".join(part for part in parts if part).strip()
+
+async def codex_chat_text(payload, history_messages=None):
+    image_paths = []
+    temp_paths = []
+    try:
+        image_values = []
+        if hasattr(payload, "images"):
+            image_values.extend([{"url": item} for item in (getattr(payload, "images", None) or []) if item])
+        if hasattr(payload, "reference_images"):
+            image_values.extend([ref.dict() for ref in (getattr(payload, "reference_images", None) or []) if getattr(ref, "url", "")])
+        image_paths, temp_paths = await codex_reference_paths(image_values)
+        raw = await run_codex_cli(
+            codex_chat_prompt(payload, history_messages),
+            model=getattr(payload, "model", "") or CODEX_DEFAULT_CHAT_MODELS[0],
+            image_paths=image_paths,
+            timeout=codex_timeout(),
+            output_last_message=True,
+        )
+        text = str(raw.get("text") or "").strip()
+        return text or "Codex CLI 返回了空回复。", raw
+    finally:
+        for path in temp_paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
+def gemini_cli_env_value(key):
+    return os.getenv(key, "") or read_api_env_value(key)
+
+def antigravity_cli_winget_candidates():
+    patterns = [
+        os.path.join(os.path.expanduser("~"), "AppData", "Local", "Microsoft", "WinGet", "Packages", "Google.AntigravityCLI_*", "agy.exe"),
+        os.path.join(os.getenv("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages", "Google.AntigravityCLI_*", "agy.exe"),
+    ]
+    candidates = []
+    for pattern in patterns:
+        if not pattern:
+            continue
+        candidates.extend(glob.glob(pattern))
+    return sorted(dict.fromkeys(path for path in candidates if os.path.exists(path)), reverse=True)
+
+def gemini_cli_executable():
+    for key in ("ANTIGRAVITY_BIN", "AGY_BIN", "GEMINI_BIN"):
+        configured = str(gemini_cli_env_value(key) or "").strip().strip('"')
+        if configured:
+            return configured
+    for name in ("agy", "agy.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in antigravity_cli_winget_candidates():
+        return candidate
+    return shutil.which("gemini") or shutil.which("gemini.exe") or shutil.which("gemini.cmd") or ""
+
+def is_antigravity_cli(exe):
+    text = str(exe or "").lower()
+    return os.path.basename(text).startswith("agy") or "antigravity" in text
+
+def gemini_cli_display_name(exe=None):
+    return "Antigravity CLI" if is_antigravity_cli(exe or gemini_cli_executable()) else "Gemini CLI"
+
+def gemini_cli_timeout(default=GEMINI_CLI_DEFAULT_TIMEOUT):
+    try:
+        return max(30, min(3600, int(os.getenv("GEMINI_CLI_TIMEOUT", str(default)) or default)))
+    except Exception:
+        return default
+
+def gemini_cli_image_timeout():
+    raw = os.getenv("ANTIGRAVITY_IMAGE_TIMEOUT") or os.getenv("GEMINI_CLI_IMAGE_TIMEOUT") or "300"
+    try:
+        return max(60, min(1800, int(raw)))
+    except Exception:
+        return 300
+
+def gemini_cli_model(model="", fallback=""):
+    value = str(model or fallback or "").strip()
+    return value or "auto"
+
+def gemini_cli_text_from_raw(raw, fallback_text=""):
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, dict):
+        for key in ("response", "text", "content", "message", "output"):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        candidates = []
+        for value in raw.values():
+            if isinstance(value, str) and value.strip():
+                candidates.append(value.strip())
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        text = gemini_cli_text_from_raw(item)
+                        if text:
+                            candidates.append(text)
+                    elif isinstance(item, str) and item.strip():
+                        candidates.append(item.strip())
+        if candidates:
+            return "\n".join(candidates).strip()
+    if isinstance(raw, list):
+        parts = [gemini_cli_text_from_raw(item) for item in raw]
+        return "\n".join(part for part in parts if part).strip()
+    return str(fallback_text or "").strip()
+
+def gemini_cli_parse_stdout(out_text):
+    text = str(out_text or "").strip()
+    if not text:
+        return {}, ""
+    try:
+        raw = json.loads(text)
+        return raw, gemini_cli_text_from_raw(raw, text)
+    except Exception:
+        pass
+    parsed = jimeng_extract_json(text)
+    if isinstance(parsed, (dict, list)) and parsed != {"text": text}:
+        return parsed, gemini_cli_text_from_raw(parsed, text)
+    return {"text": text}, text
+
+async def run_gemini_cli(prompt, model="", timeout=None, allow_tools=False):
+    exe = gemini_cli_executable()
+    if not exe:
+        raise HTTPException(status_code=400, detail="未找到 Antigravity CLI。请先安装 Google Antigravity CLI，并完成 agy 登录。")
+    timeout_seconds = timeout or gemini_cli_timeout()
+    if is_antigravity_cli(exe):
+        args = [exe, "--print-timeout", f"{int(timeout_seconds)}s"]
+        selected = gemini_cli_model(model)
+        if selected and selected != "auto":
+            args.extend(["--model", selected])
+        if allow_tools:
+            args.append("--dangerously-skip-permissions")
+        args.extend(["-p", str(prompt or "")])
+    else:
+        args = [
+            exe,
+            "--model",
+            gemini_cli_model(model),
+            "--output-format",
+            "json",
+            "--skip-trust",
+        ]
+        if allow_tools:
+            args.extend(["--approval-mode", "yolo"])
+        args.extend(["--prompt", str(prompt or "")])
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=BASE_DIR,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+    except asyncio.TimeoutError as exc:
+        if proc and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        raise HTTPException(status_code=504, detail=f"{gemini_cli_display_name(exe)} 执行超时。可设置 GEMINI_CLI_TIMEOUT 增大等待时间。") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=f"未找到 {gemini_cli_display_name(exe)}：{exe}") from exc
+    out_text, err_text = codex_decode_output(stdout, stderr)
+    raw, text = gemini_cli_parse_stdout(out_text)
+    if proc.returncode != 0:
+        message = err_text or out_text or f"exit={proc.returncode}"
+        raise HTTPException(status_code=502, detail=f"{gemini_cli_display_name(exe)} 调用失败：{message[:1200]}")
+    return {"text": text or out_text, "raw": raw, "_stdout": out_text, "_stderr": err_text}
+
+def gemini_cli_models_payload(raw=None):
+    all_models = [*GEMINI_CLI_DEFAULT_IMAGE_MODELS, *GEMINI_CLI_DEFAULT_CHAT_MODELS]
+    all_models = model_list_from_values(all_models)
+    return {
+        "ok": True,
+        "protocol": "gemini-cli",
+        "status": 200,
+        "message": "Antigravity CLI 可用，模型列表使用 auto 默认模型。",
+        "model_count": len(all_models),
+        "total": len(all_models),
+        "image_models": GEMINI_CLI_DEFAULT_IMAGE_MODELS,
+        "chat_models": GEMINI_CLI_DEFAULT_CHAT_MODELS,
+        "video_models": [],
+        "all": all_models,
+        "raw": raw or {},
+    }
+
+def gemini_cli_reference_note(reference_images=None):
+    refs = []
+    temp_paths = []
+    for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
+        url = ref.get("url") if isinstance(ref, dict) else getattr(ref, "url", "")
+        if not url:
+            continue
+        refs.append(url)
+    return refs, temp_paths
+
+async def gemini_cli_reference_paths(reference_images=None):
+    return await codex_reference_paths(reference_images)
+
+def gemini_cli_image_size_instruction(size="", model=""):
+    size_text = str(size or "").strip()
+    model_text = str(model or "").strip()
+    match = re.match(r"^\s*(\d{2,5})\s*[xX*]\s*(\d{2,5})\s*$", size_text)
+    if match:
+        width, height = int(match.group(1)), int(match.group(2))
+        if width > 0 and height > 0:
+            orientation = "正方形" if width == height else ("横版" if width > height else "竖版")
+            return (
+                f"目标输出分辨率：{width}x{height} 像素（宽 x 高），画面方向：{orientation}。"
+                f"最终保存到输出目录的图片文件实际像素必须是 {width}x{height}。"
+                "如果生成器先得到较小图片，请在保存前放大或导出到目标尺寸，不要返回 1024px 小图。"
+            )
+    combined = f"{size_text} {model_text}".lower()
+    if "4k" in combined:
+        return "目标输出为 4K 高分辨率图片；最终保存文件需要达到当前画幅对应的 4K 像素尺寸，不要默认输出 1024px 小图。"
+    if "2k" in combined:
+        return "目标输出为 2K 高分辨率图片；最终保存文件需要达到当前画幅对应的 2K 像素尺寸，不要默认输出 1024px 小图。"
+    return f"尺寸/比例参考：{size_text or 'auto'}。如果可以指定分辨率，请优先输出高分辨率图片。"
+
+async def generate_gemini_cli_provider_image(prompt, size, model, reference_images=None, provider=None):
+    ref_paths, temp_paths = await gemini_cli_reference_paths(reference_images)
+    since = time.time()
+    try:
+        ref_text = ""
+        if ref_paths:
+            ref_text = "\n参考图片本地路径：\n" + "\n".join(ref_paths)
+        size_context = f"{model or ''} {prompt or ''}"
+        image_prompt = (
+            f"你正在为 Infinite Canvas 生成图片。\n"
+            f"任务：{prompt}\n\n"
+            f"{gemini_cli_image_size_instruction(size, size_context)}\n"
+            f"{ref_text}\n\n"
+            f"如果当前 Antigravity CLI/模型支持图片生成或图片编辑，请把最终图片保存到这个本地目录：{OUTPUT_OUTPUT_DIR}\n"
+            "文件格式优先 png 或 jpg。只输出最终文件路径和一句简短说明；不要修改项目代码，不要创建额外文档。\n"
+            "如果你无法真正创建图片文件，请在 60 秒内直接回复“无法生成图片文件”，不要只写计划，也不要持续尝试。"
+        )
+        raw = await run_gemini_cli(
+            image_prompt,
+            model=model or GEMINI_CLI_DEFAULT_IMAGE_MODELS[0],
+            timeout=gemini_cli_image_timeout() if is_antigravity_cli(gemini_cli_executable()) else gemini_cli_timeout(),
+            allow_tools=True,
+        )
+        files = codex_output_image_files(since)
+        urls = []
+        for path in files:
+            processed_path = codex_postprocess_image_to_requested_size(path, size, "gemini-cli")
+            url = codex_output_url_from_path(processed_path or path)
+            if url and url not in urls:
+                urls.append(url)
+        if not urls:
+            text = f"{raw.get('text') or raw.get('_stdout') or ''}\n{raw.get('_stderr') or ''}"
+            pattern = r"([A-Za-z]:\\[^\r\n\"'<>]+\.(?:png|jpe?g|webp|gif)|/[^\r\n\"'<>]+\.(?:png|jpe?g|webp|gif))"
+            for match in re.findall(pattern, text, flags=re.I):
+                match_path = match.strip()
+                processed_path = codex_postprocess_image_to_requested_size(match_path, size, "gemini-cli")
+                url = codex_output_url_from_path(processed_path or match_path)
+                if url and url not in urls:
+                    urls.append(url)
+        if not urls:
+            status_text = (raw.get("text") or raw.get("_stdout") or raw.get("_stderr") or "")[:1200]
+            raise HTTPException(status_code=502, detail=f"{gemini_cli_display_name()} 已返回，但没有在输出目录发现图片：{status_text}")
+        return {"type": "url", "value": urls[0]}, {"images": urls, "text": raw.get("text"), "provider": "gemini-cli", "raw": raw.get("raw")}
+    finally:
+        for path in temp_paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
+def gemini_cli_chat_prompt(payload, history_messages=None):
+    parts = []
+    system_prompt = str(getattr(payload, "system_prompt", "") or "").strip()
+    if system_prompt:
+        parts.append(f"系统要求：\n{system_prompt}")
+    for item in (history_messages or [])[-MAX_HISTORY_MESSAGES:]:
+        role = str(item.get("role") or "").strip()
+        content = item.get("content")
+        if role in {"user", "assistant"} and content:
+            label = "用户" if role == "user" else "助手"
+            parts.append(f"{label}：\n{content}")
+    message = str(getattr(payload, "message", "") or "").strip()
+    parts.append(f"用户：\n{message}")
+    image_values = []
+    if hasattr(payload, "images"):
+        image_values.extend([{"url": item} for item in (getattr(payload, "images", None) or []) if item])
+    if hasattr(payload, "reference_images"):
+        image_values.extend([ref.dict() for ref in (getattr(payload, "reference_images", None) or []) if getattr(ref, "url", "")])
+    refs = []
+    temp_paths = []
+    return "\n\n".join(part for part in parts if part).strip(), image_values
+
+async def gemini_cli_chat_text(payload, history_messages=None):
+    temp_paths = []
+    try:
+        prompt, image_values = gemini_cli_chat_prompt(payload, history_messages)
+        image_paths, temp_paths = await gemini_cli_reference_paths(image_values)
+        if image_paths:
+            prompt = f"{prompt}\n\n可参考的本地图片路径：\n" + "\n".join(image_paths)
+        prompt = f"{prompt}\n\n请直接回答用户，输出纯文本，不要修改项目文件。"
+        raw = await run_gemini_cli(
+            prompt,
+            model=getattr(payload, "model", "") or GEMINI_CLI_DEFAULT_CHAT_MODELS[0],
+            timeout=gemini_cli_timeout(),
+            allow_tools=False,
+        )
+        text = str(raw.get("text") or "").strip()
+        return text or f"{gemini_cli_display_name()} 返回了空回复。", raw
+    finally:
+        for path in temp_paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
 def is_yuli_provider(provider):
     # 玉玉API（yuli.host）的视频接口走自有格式（/v1/video/create + /v1/video/query），
     # 与通用 OpenAI /v1/videos/generations 不同，需单独识别。
     base_url = str((provider or {}).get("base_url") or "").lower()
     return "yuli.host" in base_url
+
+def is_lingjing_provider(provider):
+    base_url = str((provider or {}).get("base_url") or "").lower()
+    provider_id = str((provider or {}).get("id") or "").strip().lower()
+    return provider_id == "lingjing" or "apistudio.vip" in base_url
 
 def is_agnes_provider(provider, model=""):
     base_url = str((provider or {}).get("base_url") or "").lower()
@@ -3672,13 +5849,50 @@ def jimeng_cli_executable():
         return configured
     return shutil.which("dreamina") or shutil.which("dreamina.exe") or shutil.which("dreamina.cmd") or ""
 
+def decode_utf16_auto(raw: bytes) -> str:
+    # WSL/Windows interop emits UTF-16 for null-heavy diagnostics, but the
+    # endianness varies by source (console vs proxy vs subprocess), so a
+    # hard-coded "utf-16le" silently byte-swaps UTF-16BE text into garbage
+    # (e.g. "localhost" -> 氀漀挀愀氀栀漀猀琀). Decode both ways and keep
+    # whichever produces more plain ASCII, since diagnostics are ASCII-heavy.
+    try:
+        le = raw.decode("utf-16le", errors="ignore")
+    except Exception:
+        le = ""
+    try:
+        be = raw.decode("utf-16be", errors="ignore")
+    except Exception:
+        be = ""
+    def ascii_score(text):
+        return sum(1 for ch in text if 0x20 <= ord(ch) <= 0x7e)
+    return le if ascii_score(le) >= ascii_score(be) else be
+
 def decode_wsl_output(data: bytes) -> str:
     data = data or b""
     if not data:
         return ""
+
+    # WSL can mix UTF-16 diagnostics with UTF-8 command output in the same
+    # stream. Decode per line so a WSL proxy warning does not corrupt CLI errors.
+    if b"\x00" in data[:400]:
+        lines = []
+        for raw_line in data.splitlines():
+            if not raw_line:
+                lines.append("")
+                continue
+            sample = raw_line[:200]
+            nul_ratio = sample.count(0) / max(1, len(sample))
+            if nul_ratio > 0.2:
+                try:
+                    lines.append(decode_utf16_auto(raw_line))
+                    continue
+                except Exception:
+                    pass
+            lines.append(raw_line.decode("utf-8-sig", errors="ignore"))
+        return "\n".join(lines)
     if b"\x00" in data[:200]:
         try:
-            return data.decode("utf-16le", errors="ignore")
+            return decode_utf16_auto(data)
         except Exception:
             pass
     return data.decode("utf-8-sig", errors="ignore")
@@ -3716,13 +5930,42 @@ def jimeng_wsl_base_args(exe="wsl.exe"):
 
 def jimeng_clean_wsl_stderr(text):
     lines = []
+    skip_next_warning_context = False
     for line in str(text or "").splitlines():
         clean = line.replace("\x00", "").strip()
         low = clean.lower()
         is_proxy_warning = "localhost" in low and "wsl" in low and ("nat" in low or "proxy" in low or "代理" in clean)
-        if clean and not is_proxy_warning:
+        # Windows/WSL can mojibake the proxy warning. Keep explicit failures, but
+        # do not turn a completed Dreamina task into a failed request for this noise.
+        is_proxy_mojibake = "localhost" in low and len(clean) < 120 and not any(
+            token in low for token in ("error", "failed", "traceback", "exception", "refused", "denied")
+        )
+        is_python_warning = "requestsdependencywarning" in low or (skip_next_warning_context and clean.startswith("warnings.warn("))
+        skip_next_warning_context = "requestsdependencywarning" in low
+        if clean and not is_proxy_warning and not is_proxy_mojibake and not is_python_warning:
             lines.append(clean)
     return "\n".join(lines).strip()
+
+def jimeng_has_result_payload(raw):
+    """Recognize CLI output that is usable even when its process exit code is non-zero."""
+    found = False
+    def visit(value):
+        nonlocal found
+        if found:
+            return
+        if isinstance(value, dict):
+            keys = {str(key).lower() for key in value}
+            if keys & {"submit_id", "submitid", "task_id", "taskid", "gen_status", "result_json", "images", "videos", "data"}:
+                found = True
+                return
+            for item in value.values():
+                if isinstance(item, (dict, list)):
+                    visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+    visit(raw)
+    return found
 
 def windows_path_to_wsl(path):
     text = str(path or "").replace("\\", "/")
@@ -3747,6 +5990,13 @@ def jimeng_poll_seconds(default=JIMENG_DEFAULT_POLL_SECONDS):
         return max(1, min(3600, int(os.getenv("JIMENG_POLL_SECONDS", str(default)) or default)))
     except Exception:
         return default
+
+def jimeng_video_submit_poll_seconds():
+    """Keep the HTTP submission short; pending jobs continue through query_result polling."""
+    try:
+        return max(0, min(30, int(os.getenv("JIMENG_VIDEO_SUBMIT_POLL", "12") or 12)))
+    except Exception:
+        return 12
 
 def jimeng_extract_json(text):
     text = str(text or "").strip()
@@ -3796,8 +6046,17 @@ async def run_jimeng_cli(args, timeout=120, raw_text=False):
         raise HTTPException(status_code=400, detail=f"未找到即梦 CLI：{exe}") from exc
     out_text, clean_err_text = jimeng_decode_cli_output(stdout, stderr)
     if proc.returncode != 0:
+        # Some Dreamina CLI versions return a non-zero code after already emitting
+        # a usable task payload. Preserve that task so the canvas can continue polling.
+        if out_text:
+            raw = jimeng_extract_json(out_text)
+            if isinstance(raw, dict) and jimeng_has_result_payload(raw):
+                raw.setdefault("_stdout", out_text)
+                if clean_err_text:
+                    raw.setdefault("_stderr", clean_err_text)
+                return raw
         message = clean_err_text or out_text or f"exit={proc.returncode}"
-        raise HTTPException(status_code=502, detail=f"即梦 CLI 调用失败：{message[:1000]}")
+        raise HTTPException(status_code=502, detail=f"即梦 CLI 调用失败：{jimeng_friendly_error_detail(message[:1000])}")
     # 帮助等纯文本输出不应被 JSON 提取吞掉（如 [0.5, 8] 会被误判为结果）
     if raw_text:
         return {"_stdout": out_text, "_stderr": clean_err_text}
@@ -3961,7 +6220,13 @@ def jimeng_failure_reason(raw):
             for item in value:
                 visit(item)
     visit(raw)
-    return found[0] if found else ""
+    return jimeng_friendly_error_detail(found[0]) if found else ""
+
+def jimeng_friendly_error_detail(detail):
+    text = str(detail or "").strip()
+    if "aigccomplianceconfirmationrequired" in text.lower():
+        return "即梦要求先完成内容安全授权。请在 Dreamina 网页端按提示确认授权后，再返回此处重试。"
+    return text
 
 def jimeng_collect_media_values(value, outputs):
     media_ext = re.compile(r"\.(png|jpe?g|webp|gif|bmp|mp4|webm|mov|m4v|avi|mkv)(\?|#|$)", re.I)
@@ -4009,11 +6274,14 @@ def jimeng_ratio_from_size(size, fallback="1:1"):
 
 # 官方 dreamina 支持的图片模型（来自 text2image/image2image -h）。
 # image2image 不支持 3.0/3.1。
-JIMENG_TEXT2IMAGE_MODELS = {"3.0", "3.1", "4.0", "4.1", "4.5", "4.6", "5.0"}
-JIMENG_IMAGE2IMAGE_MODELS = {"4.0", "4.1", "4.5", "4.6", "5.0"}
+JIMENG_TEXT2IMAGE_MODELS = {"3.0", "3.1", "4.0", "4.1", "4.5", "4.6", "4.7", "5.0", "5.0Pro"}
+JIMENG_IMAGE2IMAGE_MODELS = {"4.0", "4.1", "4.5", "4.6", "4.7", "5.0", "5.0Pro"}
 
 def jimeng_normalize_image_model(model):
-    match = re.search(r"(\d+\.\d+)", str(model or ""))
+    text = str(model or "").strip()
+    if re.search(r"\b5(?:\.0)?\s*[-_ ]?pro\b", text, re.IGNORECASE):
+        return "5.0Pro"
+    match = re.search(r"(\d+\.\d+)", text)
     return match.group(1) if match else ""
 
 def jimeng_image_model_version(model, mode="text2image"):
@@ -4031,81 +6299,125 @@ def jimeng_image_resolution(model, size, mode="text2image"):
         desired = "2k"
     else:
         width, height = parse_size_pair(size)
-        desired = "4k" if max(width, height) > 2048 else "2k"
+        longest_side = max(width, height)
+        pixel_count = width * height
+        if longest_side > 3072 or pixel_count > 6000000:
+            desired = "4k"
+        elif longest_side > 1536 or pixel_count > 1572864:
+            desired = "2k"
+        else:
+            desired = "1k"
     # 按官方规则收敛到模型允许的分辨率
     version = jimeng_normalize_image_model(model)
     if mode == "image2image":
-        # image2image 只支持 2k/4k
+        if version == "5.0Pro":
+            return desired if desired in {"1k", "2k", "4k"} else "1k"
         return "4k" if desired == "4k" else "2k"
-    if version in ("3.0", "3.1"):
-        # 3.0/3.1 只支持 1k/2k
+    if version in ("3.0", "3.1", "5.0Pro"):
+        if version == "5.0Pro" and desired == "4k":
+            return "4k"
         return "1k" if desired == "1k" else "2k"
     # 4.x/5.0 只支持 2k/4k
     return "4k" if desired == "4k" else "2k"
 
-# 仅 VIP seedance 支持 1080P；其余模型最高 720P（官方无 480P 选项）
-JIMENG_VIDEO_1080P_MODELS = {"seedance2.0_vip", "seedance2.0fast_vip"}
+JIMENG_VIDEO_HIGH_RES_MODELS = {"seedance2.0_vip"}
+JIMENG_VIDEO_MODEL_VERSIONS = {
+    "seedance1.0fast", "seedance1.5pro", "seedance2.0", "seedance2.0fast",
+    "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini",
+}
+JIMENG_VIDEO_MODELS_BY_COMMAND = {
+    "text2video": {"seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini"},
+    "image2video": {"seedance1.0fast", "seedance1.5pro", "seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini"},
+    "multimodal2video": {"seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini"},
+    "frames2video": {"seedance1.5pro", "seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini"},
+}
 
 def jimeng_video_resolution(model, resolution):
     version = jimeng_video_model_version(model)
-    requested = str(resolution or "").strip().upper()
-    if requested not in {"480P", "720P", "1080P"}:
-        text = str(model or "").lower()
-        requested = "1080P" if "1080" in text else "720P"
-    if requested == "1080P" and version in JIMENG_VIDEO_1080P_MODELS:
-        return "1080P"
-    return "720P"
+    requested = str(resolution or "").strip().lower()
+    if not requested:
+        requested = "720p"
+    elif requested in {"4k", "4kp"}:
+        requested = "4k"
+    elif requested in {"1080p", "1080"}:
+        requested = "1080p"
+    elif requested in {"720p", "720"}:
+        requested = "720p"
+    else:
+        raise HTTPException(status_code=400, detail="即梦视频只支持 720p；seedance2.0_vip 额外支持 1080p 和 4k。")
+    if version not in JIMENG_VIDEO_HIGH_RES_MODELS:
+        if requested != "720p":
+            raise HTTPException(status_code=400, detail=f"即梦模型 {version or model} 只支持 720p。")
+        return requested
+    return requested
 
 # 各模型支持的时长区间（秒）：3.0 系列 3-10，3.5pro 4-12，seedance 4-15
-def jimeng_video_duration_range(model):
+def jimeng_video_duration_range(model, command=""):
     version = jimeng_video_model_version(model)
-    if version in ("3.0", "3.0fast", "3.0pro"):
-        return 3, 10
-    if version == "3.5pro":
-        return 4, 12
+    if command in {"image2video", "frames2video"} and version == "seedance1.5pro":
+        return 5, 12
+    if command == "image2video" and version == "seedance1.0fast":
+        return 5, 10
     return 4, 15
 
-def jimeng_video_duration(duration, model=None):
-    low, high = jimeng_video_duration_range(model)
+def jimeng_video_duration(duration, model=None, command=""):
+    low, high = jimeng_video_duration_range(model, command)
     default = max(low, min(high, 5))
     try:
         text = str(duration).strip() if duration is not None else ""
         value = default if text == "" else int(text)
     except Exception:
-        value = default
-    return max(low, min(high, value))
+        raise HTTPException(status_code=400, detail=f"即梦视频时长必须是 {low}-{high} 秒的整数。")
+    if not low <= value <= high:
+        raise HTTPException(status_code=400, detail=f"即梦模型 {jimeng_video_model_version(model) or model} 只支持 {low}-{high} 秒时长。")
+    return value
 
 def jimeng_transition_duration(total_duration, transition_count):
     count = max(1, int(transition_count or 1))
     try:
-        total = float(total_duration or 5)
+        total = float(total_duration) if str(total_duration).strip() else 0.0
     except Exception:
-        total = 5.0
-    return max(0.5, min(8.0, total / count))
+        total = 0.0
+    return max(1, min(8, int(round(3.0 if total <= 0 else total / count))))
+
+def jimeng_multiframe_transition_prompts(prompt, segments):
+    segments = max(1, int(segments or 1))
+    prompts = [line.strip() for line in str(prompt or "").splitlines() if line.strip()]
+    if not prompts:
+        return []
+    if len(prompts) == 1:
+        prompts *= segments
+    elif len(prompts) < segments:
+        prompts.extend([prompts[-1]] * (segments - len(prompts)))
+    return prompts[:segments]
 
 def jimeng_video_model_version(model):
     value = str(model or "").strip()
     low = value.lower()
     aliases = {
+        "seedance1.0fast": "seedance1.0fast",
+        "seedance1.5pro": "seedance1.5pro",
         "seedance2.0fast_vip": "seedance2.0fast_vip",
         "seedance2.0_vip": "seedance2.0_vip",
+        "seedance2.0mini": "seedance2.0mini",
         "seedance2.0fast": "seedance2.0fast",
         "seedance2.0": "seedance2.0",
-        "3.0_fast": "3.0fast",
-        "3.0fast": "3.0fast",
-        "3.0_pro": "3.0pro",
-        "3.0pro": "3.0pro",
-        "3.5_pro": "3.5pro",
-        "3.5pro": "3.5pro",
-        "3.0": "3.0",
     }
     for key, mapped in aliases.items():
         if key in low:
-            return mapped
+            return mapped if mapped in JIMENG_VIDEO_MODEL_VERSIONS else ""
     return ""
 
+def jimeng_video_model_for_command(model, command):
+    version = jimeng_video_model_version(model)
+    allowed = JIMENG_VIDEO_MODELS_BY_COMMAND.get(command) or set()
+    if version in allowed:
+        return version
+    supported = "、".join(sorted(allowed))
+    raise HTTPException(status_code=400, detail=f"即梦 {command} 不支持模型「{model}」。可用模型：{supported}。")
+
 def jimeng_video_resolution_arg(model, resolution):
-    return jimeng_video_resolution(model, resolution).lower()
+    return jimeng_video_resolution(model, resolution)
 
 def jimeng_video_ratio_arg(aspect_ratio):
     value = str(aspect_ratio or "").strip()
@@ -4114,12 +6426,29 @@ def jimeng_video_ratio_arg(aspect_ratio):
         return value
     return ""
 
-def jimeng_append_model_resolution_args(args, payload: CanvasVideoRequest, include_model=False):
-    model_version = jimeng_video_model_version(payload.model)
-    if include_model and model_version:
+def jimeng_video_ratio(aspect_ratio, default="16:9"):
+    value = str(aspect_ratio or "").strip()
+    if not value:
+        return default
+    ratio = jimeng_video_ratio_arg(value)
+    if not ratio:
+        raise HTTPException(status_code=400, detail="即梦视频比例仅支持 1:1、3:4、16:9、4:3、9:16、21:9。")
+    return ratio
+
+def jimeng_append_model_resolution_args(args, payload: CanvasVideoRequest, model_version=""):
+    if model_version:
         args.append(f"--model_version={model_version}")
-    if payload.resolution:
-        args.append(f"--video_resolution={jimeng_video_resolution_arg(payload.model, payload.resolution)}")
+    args.append(f"--video_resolution={jimeng_video_resolution_arg(model_version or payload.model, payload.resolution)}")
+
+def jimeng_multiframe_resolution(resolution):
+    value = str(resolution or "").strip().lower()
+    if not value:
+        return "720p"
+    if value in {"720", "720p"}:
+        return "720p"
+    if value in {"1080", "1080p"}:
+        return "1080p"
+    raise HTTPException(status_code=400, detail="即梦多帧视频只支持 720p 或 1080p。")
 
 def jimeng_video_ref_role(ref):
     role = getattr(ref, "role", "")
@@ -4258,12 +6587,15 @@ async def generate_jimeng_provider_image(prompt, size, model, reference_images=N
     try:
         args = []
         if refs:
-            image_path, created = await jimeng_prepare_local_media(refs[0].get("url"), "image")
-            temp_paths.extend(created)
+            image_paths = []
+            for ref in refs[:10]:
+                image_path, created = await jimeng_prepare_local_media(ref.get("url"), "image")
+                image_paths.append(jimeng_cli_path_arg(image_path))
+                temp_paths.extend(created)
             model_version = jimeng_image_model_version(model, "image2image")
             args = [
                 "image2image",
-                f"--images={jimeng_cli_path_arg(image_path)}",
+                f"--images={','.join(image_paths)}",
                 f"--prompt={prompt}",
                 f"--resolution_type={jimeng_image_resolution(model, size, 'image2image')}",
                 f"--poll={jimeng_poll_seconds()}",
@@ -4291,14 +6623,46 @@ async def generate_jimeng_provider_image(prompt, size, model, reference_images=N
             except Exception:
                 pass
 
+JIMENG_UPSCALE_RESOLUTIONS = {"2k", "4k", "8k"}
+
+def jimeng_normalize_upscale_resolution(value):
+    resolution = str(value or "").strip().lower()
+    return resolution if resolution in JIMENG_UPSCALE_RESOLUTIONS else "2k"
+
+async def generate_jimeng_upscale_image(reference_images, resolution_type):
+    refs = [ref for ref in (reference_images or []) if ref.get("url")]
+    if not refs:
+        raise HTTPException(status_code=400, detail="请先选择要放大的图片")
+    temp_paths = []
+    try:
+        image_path, created = await jimeng_prepare_local_media(refs[0]["url"], "image")
+        temp_paths.extend(created)
+        raw = await run_jimeng_cli([
+            "image_upscale",
+            f"--image={jimeng_cli_path_arg(image_path)}",
+            f"--resolution_type={jimeng_normalize_upscale_resolution(resolution_type)}",
+            f"--poll={jimeng_poll_seconds()}",
+        ], timeout=jimeng_poll_seconds() + 120)
+        urls = await jimeng_store_outputs(raw, "image")
+        return {"type": "url", "value": urls[0]}, raw
+    finally:
+        for path in temp_paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
 async def generate_jimeng_video(payload: CanvasVideoRequest, provider):
     image_refs = [ref for ref in (payload.images or []) if jimeng_video_ref_url(ref)]
     video_refs = [url for url in (payload.videos or []) if str(url or "").strip()]
     audio_refs = [url for url in (payload.audios or []) if str(url or "").strip()][:3]
-    duration = jimeng_video_duration(payload.duration, payload.model)
     temp_paths = []
     try:
         if payload.multimodal or video_refs or audio_refs:
+            if not image_refs and not video_refs:
+                raise HTTPException(status_code=400, detail="即梦全能参考至少需要一张图片或一个视频，音频不能单独生成视频。")
+            model_version = jimeng_video_model_for_command(payload.model, "multimodal2video")
+            duration = jimeng_video_duration(payload.duration, model_version, "multimodal2video")
             image_paths = []
             video_paths = []
             audio_paths = []
@@ -4320,10 +6684,8 @@ async def generate_jimeng_video(payload: CanvasVideoRequest, provider):
                 f"--duration={duration}",
                 f"--poll={jimeng_poll_seconds()}",
             ]
-            ratio = jimeng_video_ratio_arg(payload.aspect_ratio)
-            if ratio:
-                args.append(f"--ratio={ratio}")
-            jimeng_append_model_resolution_args(args, payload, include_model=True)
+            args.append(f"--ratio={jimeng_video_ratio(payload.aspect_ratio)}")
+            jimeng_append_model_resolution_args(args, payload, model_version)
             for image_path in image_paths:
                 args.append(f"--image={jimeng_cli_path_arg(image_path)}")
             for video_path in video_paths:
@@ -4331,9 +6693,13 @@ async def generate_jimeng_video(payload: CanvasVideoRequest, provider):
             for audio_path in audio_paths:
                 args.append(f"--audio={jimeng_cli_path_arg(audio_path)}")
         elif len(image_refs) >= 2:
+            if len(image_refs) > 20:
+                raise HTTPException(status_code=400, detail="即梦多帧视频最多支持 20 张图片。")
             first_frame = next((ref for ref in image_refs if jimeng_video_ref_role(ref) == "first_frame"), None)
             last_frame = next((ref for ref in image_refs if jimeng_video_ref_role(ref) == "last_frame"), None)
             if first_frame and last_frame:
+                model_version = jimeng_video_model_for_command(payload.model, "frames2video")
+                duration = jimeng_video_duration(payload.duration, model_version, "frames2video")
                 first_path, created = await jimeng_prepare_local_media(jimeng_video_ref_url(first_frame), "image")
                 temp_paths.extend(created)
                 last_path, created = await jimeng_prepare_local_media(jimeng_video_ref_url(last_frame), "image")
@@ -4346,7 +6712,7 @@ async def generate_jimeng_video(payload: CanvasVideoRequest, provider):
                     f"--duration={duration}",
                     f"--poll={jimeng_poll_seconds()}",
                 ]
-                jimeng_append_model_resolution_args(args, payload, include_model=True)
+                jimeng_append_model_resolution_args(args, payload, model_version)
             else:
                 image_paths = []
                 for ref in image_refs:
@@ -4356,47 +6722,51 @@ async def generate_jimeng_video(payload: CanvasVideoRequest, provider):
                 args = [
                     "multiframe2video",
                     f"--images={','.join(jimeng_cli_path_arg(path) for path in image_paths)}",
-                    f"--prompt={payload.prompt}",
-                    f"--duration={duration}",
                     f"--poll={jimeng_poll_seconds()}",
                 ]
-                jimeng_append_model_resolution_args(args, payload, include_model=True)
+                # multiframe2video has its own transition arguments and does not
+                # accept model_version. The CLI requires an explicit resolution.
+                args.append(f"--video_resolution={jimeng_multiframe_resolution(payload.resolution)}")
+                segments = max(1, len(image_paths) - 1)
+                segment_duration = jimeng_transition_duration(payload.duration, segments)
+                if len(image_paths) <= 2:
+                    if str(payload.prompt or "").strip():
+                        args.append(f"--prompt={payload.prompt}")
+                    args.append(f"--duration={segment_duration}")
+                else:
+                    for segment_prompt in jimeng_multiframe_transition_prompts(payload.prompt, segments):
+                        args.append(f"--transition-prompt={segment_prompt}")
+                    for _ in range(segments):
+                        args.append(f"--transition-duration={segment_duration}")
         elif image_refs:
+            model_version = jimeng_video_model_for_command(payload.model, "image2video")
+            duration = jimeng_video_duration(payload.duration, model_version, "image2video")
             image_path, created = await jimeng_prepare_local_media(jimeng_video_ref_url(image_refs[0]), "image")
             temp_paths.extend(created)
-            ratio = jimeng_video_ratio_arg(payload.aspect_ratio)
-            if ratio:
-                args = [
-                    "multimodal2video",
-                    f"--image={jimeng_cli_path_arg(image_path)}",
-                    f"--prompt={payload.prompt}",
-                    f"--duration={duration}",
-                    f"--ratio={ratio}",
-                    f"--poll={jimeng_poll_seconds()}",
-                ]
-                jimeng_append_model_resolution_args(args, payload, include_model=True)
-            else:
-                args = [
-                    "image2video",
-                    f"--image={jimeng_cli_path_arg(image_path)}",
-                    f"--prompt={payload.prompt}",
-                    f"--duration={duration}",
-                    f"--poll={jimeng_poll_seconds()}",
-                ]
-                jimeng_append_model_resolution_args(args, payload, include_model=True)
+            args = [
+                "image2video",
+                f"--image={jimeng_cli_path_arg(image_path)}",
+                f"--prompt={payload.prompt}",
+                f"--duration={duration}",
+                f"--poll={jimeng_poll_seconds()}",
+            ]
+            jimeng_append_model_resolution_args(args, payload, model_version)
         else:
+            model_version = jimeng_video_model_for_command(payload.model, "text2video")
+            duration = jimeng_video_duration(payload.duration, model_version, "text2video")
             args = [
                 "text2video",
                 f"--prompt={payload.prompt}",
                 f"--duration={duration}",
-                f"--ratio={payload.aspect_ratio or '16:9'}",
-                f"--video_resolution={jimeng_video_resolution(payload.model, payload.resolution)}",
+                f"--ratio={jimeng_video_ratio(payload.aspect_ratio)}",
                 f"--poll={jimeng_poll_seconds()}",
             ]
-            model_version = jimeng_video_model_version(payload.model)
-            if model_version:
-                args.append(f"--model_version={model_version}")
-        raw = await run_jimeng_cli(args, timeout=jimeng_poll_seconds() + 180)
+            jimeng_append_model_resolution_args(args, payload, model_version)
+        # Do not hold the canvas request open for the full cloud generation.
+        # A pending result carries submit_id and is resumed by the existing UI poller.
+        submit_poll = jimeng_video_submit_poll_seconds()
+        args = [f"--poll={submit_poll}" if str(arg).startswith("--poll=") else arg for arg in args]
+        raw = await run_jimeng_cli(args, timeout=submit_poll + 180)
         urls = await jimeng_store_outputs(raw, "video")
         return {"videos": urls, "task_id": jimeng_submit_id(raw) or None, "raw": raw}
     finally:
@@ -4411,8 +6781,13 @@ IMAGE_TASK_FAILED_STATUSES = {"FAILURE", "FAILED", "FAIL", "ERROR", "ERRORED", "
 
 def image_task_url_for_provider(provider, task_id):
     base_url = (provider.get("base_url") if provider else AI_BASE_URL).rstrip("/")
-    is_apimart = is_apimart_provider(provider)
-    if is_apimart:
+    if is_tudou_async_image_mode(provider):
+        return f"{base_url}/tasks/{task_id}" if base_url.endswith("/v1") else f"{base_url}/v1/tasks/{task_id}"
+    # 异步生图（openai-video-proxy）模式优先于 apimart 协议判断：
+    # 提交走 /v1/videos，轮询必须走 /v1/videos/{id}；否则 protocol=apimart 的平台会错走 /v1/tasks/{id}
+    if normalize_image_request_mode((provider or {}).get("image_request_mode")) == "openai-video-proxy":
+        return f"{base_url}/videos/{task_id}" if base_url.endswith("/v1") else f"{base_url}/v1/videos/{task_id}"
+    if is_apimart_provider(provider):
         return f"{base_url}/tasks/{task_id}" if base_url.endswith("/v1") else f"{base_url}/v1/tasks/{task_id}"
     return f"{base_url}/images/tasks/{task_id}" if base_url.endswith("/v1") else f"{base_url}/v1/images/tasks/{task_id}"
 
@@ -4430,17 +6805,45 @@ def image_task_fail_reason(payload):
     error = task_data.get("error") if isinstance(task_data.get("error"), dict) else {}
     return task_data.get("fail_reason") or task_data.get("message") or error.get("message") or (payload.get("message") if isinstance(payload, dict) else "") or "生图任务失败"
 
+async def httpx_request_with_transient_retries(client, method, url, attempts=2, retry_delay=1.2, **kwargs):
+    attempts = max(1, int(attempts or 1))
+    last_exc = None
+    retry_statuses = {502, 503, 504, 520, 522, 524}
+    for attempt in range(attempts):
+        try:
+            response = await client.request(method, url, **kwargs)
+            if response.status_code in retry_statuses and attempt + 1 < attempts:
+                await asyncio.sleep(retry_delay * (attempt + 1))
+                continue
+            return response
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout) as exc:
+            last_exc = exc
+            if attempt + 1 >= attempts:
+                raise
+            print(f"[HTTPX-RETRY] {method} {url} transient error: {exc}; retry {attempt + 2}/{attempts}", flush=True)
+            await asyncio.sleep(retry_delay * (attempt + 1))
+    if last_exc:
+        raise last_exc
+    raise httpx.HTTPError(f"请求失败：{method} {url}")
+
 async def fetch_image_task_payload(client, task_id, provider=None):
     task_url = image_task_url_for_provider(provider, task_id)
-    response = await client.get(task_url, headers=api_headers(provider=provider))
+    response = await httpx_request_with_transient_retries(
+        client,
+        "GET",
+        task_url,
+        attempts=3,
+        headers=api_headers(provider=provider),
+    )
     response.raise_for_status()
     return response.json()
 
 async def wait_for_image_task(client, task_id, provider=None):
     is_apimart = is_apimart_provider(provider)
-    timeout = APIMART_IMAGE_TASK_TIMEOUT if is_apimart else IMAGE_TASK_TIMEOUT
-    interval = APIMART_IMAGE_POLL_INTERVAL if is_apimart else IMAGE_POLL_INTERVAL
-    initial_delay = APIMART_IMAGE_INITIAL_POLL_DELAY if is_apimart else 0
+    is_tudou_async = is_tudou_async_image_mode(provider)
+    timeout = TUDOU_ASYNC_IMAGE_TASK_TIMEOUT if is_tudou_async else APIMART_IMAGE_TASK_TIMEOUT if is_apimart else IMAGE_TASK_TIMEOUT
+    interval = TUDOU_ASYNC_IMAGE_POLL_INTERVAL if is_tudou_async else APIMART_IMAGE_POLL_INTERVAL if is_apimart else IMAGE_POLL_INTERVAL
+    initial_delay = TUDOU_ASYNC_IMAGE_INITIAL_POLL_DELAY if is_tudou_async else APIMART_IMAGE_INITIAL_POLL_DELAY if is_apimart else 0
     deadline = time.monotonic() + timeout
     last_payload = {}
     while time.monotonic() < deadline:
@@ -4470,33 +6873,72 @@ def output_storage(category="output"):
     return (OUTPUT_INPUT_DIR, "input") if category == "input" else (OUTPUT_OUTPUT_DIR, "output")
 
 def output_url_for(filename, category="output"):
-    _, subdir = output_storage(category)
-    return f"/assets/{subdir}/{filename}"
+    folder, subdir = output_storage(category)
+    rel = str(filename or "").replace("\\", "/").lstrip("/")
+    try:
+        asset_rel = os.path.relpath(os.path.join(folder, rel), ASSETS_DIR).replace("\\", "/")
+        if not asset_rel.startswith("../") and asset_rel != "..":
+            return f"/assets/{urllib.parse.quote(asset_rel, safe='/')}"
+    except Exception:
+        pass
+    kind = "upload" if category == "input" else "generated"
+    return f"/api/storage-files/{kind}/{urllib.parse.quote(rel, safe='/')}"
 
 def output_path_for(filename, category="output"):
     folder, _ = output_storage(category)
     return os.path.join(folder, filename)
 
+def storage_kind_dir(kind):
+    kind = str(kind or "").strip().lower()
+    if kind == "upload":
+        return os.path.abspath(OUTPUT_INPUT_DIR)
+    if kind == "generated":
+        return os.path.abspath(OUTPUT_OUTPUT_DIR)
+    if kind == "local":
+        return os.path.abspath(LOCAL_UPLOAD_DIR)
+    raise HTTPException(status_code=404, detail="未知存储目录")
+
+def storage_file_path(kind, rel):
+    root = storage_kind_dir(kind)
+    rel_path = str(rel or "").replace("\\", "/").lstrip("/")
+    rel_path = os.path.normpath(rel_path).replace("\\", "/")
+    if not rel_path or rel_path == "." or rel_path == ".." or rel_path.startswith("../") or os.path.isabs(rel_path):
+        raise HTTPException(status_code=400, detail="非法文件路径")
+    path = os.path.abspath(os.path.join(root, rel_path))
+    try:
+        if os.path.commonpath([root, path]) != root:
+            raise HTTPException(status_code=400, detail="非法文件路径")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法文件路径")
+    return path if os.path.exists(path) else None
+
 def output_file_from_url(url):
     if isinstance(url, dict):
         url = url.get("url", "")
-    if not url or not (url.startswith("/output/") or url.startswith("/assets/")):
+    if not url:
         return None
     clean = urllib.parse.unquote(url.split("?", 1)[0]).replace("\\", "/")
+    if clean.startswith("/api/storage-files/"):
+        rest = clean[len("/api/storage-files/"):].lstrip("/")
+        kind, _, rel = rest.partition("/")
+        return storage_file_path(kind, rel) if kind and rel else None
+    if not (clean.startswith("/output/") or clean.startswith("/assets/")):
+        return None
     if clean.startswith("/assets/"):
         root = ASSETS_DIR
         rel = clean[len("/assets/"):]
     else:
-        root = OUTPUT_DIR
         rel = clean[len("/output/"):]
     rel = rel.lstrip("/")
     if not rel:
         return None
-    path = os.path.abspath(os.path.join(root, rel))
-    output_root = os.path.abspath(root)
-    if os.path.commonpath([output_root, path]) != output_root or not os.path.exists(path):
-        return None
-    return path
+    roots = [ASSETS_DIR] if clean.startswith("/assets/") else [OUTPUT_OUTPUT_DIR, OUTPUT_DIR]
+    for root in roots:
+        path = os.path.abspath(os.path.join(root, rel))
+        output_root = os.path.abspath(root)
+        if os.path.commonpath([output_root, path]) == output_root and os.path.exists(path):
+            return path
+    return None
 
 def image_has_alpha(img: Image.Image) -> bool:
     if img.mode in ("RGBA", "LA"):
@@ -4504,6 +6946,112 @@ def image_has_alpha(img: Image.Image) -> bool:
     if img.mode == "P":
         return "transparency" in img.info
     return False
+
+STORAGE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"}
+
+def storage_file_item(kind, root, path):
+    rel = os.path.relpath(path, root).replace("\\", "/")
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    item = {
+        "id": f"{kind}:{rel}",
+        "kind": kind,
+        "rel": rel,
+        "name": os.path.basename(path),
+        "folder": os.path.dirname(rel).replace("\\", "/"),
+        "url": f"/api/storage-files/{kind}/{urllib.parse.quote(rel, safe='/')}",
+        "size": stat.st_size,
+        "created_at": stat.st_mtime,
+    }
+    try:
+        with Image.open(path) as img:
+            item["width"], item["height"] = img.size
+    except Exception:
+        pass
+    return item
+
+@app.get("/api/storage-settings")
+async def get_storage_settings():
+    settings = load_storage_settings()
+    return {
+        "dirs": settings["dirs"],
+        "defaults": {key: os.path.abspath(value) for key, value in DEFAULT_STORAGE_DIRS.items()},
+    }
+
+@app.patch("/api/storage-settings")
+async def update_storage_settings(payload: Dict[str, str]):
+    return save_storage_settings(payload or {})
+
+@app.get("/api/storage-files")
+async def list_storage_files(kind: str = "generated", offset: int = 0, limit: int = 80):
+    root = storage_kind_dir(kind)
+    os.makedirs(root, exist_ok=True)
+    offset = max(0, int(offset or 0))
+    limit = max(20, min(200, int(limit or 80)))
+    items = []
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted([d for d in dirs if not d.startswith(".") and not d.startswith("._")], key=str.lower)
+        for name in sorted(files, key=str.lower):
+            if name.startswith(".") or name.startswith("._"):
+                continue
+            if os.path.splitext(name)[1].lower() not in STORAGE_IMAGE_EXTS:
+                continue
+            item = storage_file_item(kind, root, os.path.join(current, name))
+            if item:
+                items.append(item)
+    items.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
+    total = len(items)
+    page_items = items[offset:offset + limit]
+    return {
+        "kind": kind,
+        "root": root,
+        "items": page_items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(page_items) < total,
+    }
+
+@app.get("/api/storage-files/{kind}/{rel_path:path}")
+async def get_storage_file(kind: str, rel_path: str):
+    path = storage_file_path(kind, rel_path)
+    if not path or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(path, media_type=content_type_for_path(path))
+
+@app.post("/api/storage-files/delete")
+async def delete_storage_files(payload: Dict[str, Any]):
+    kind = str((payload or {}).get("kind") or "").strip()
+    rels = [str(item or "").strip() for item in ((payload or {}).get("items") or []) if str(item or "").strip()]
+    if not rels:
+        raise HTTPException(status_code=400, detail="请选择要删除的文件")
+    removed = 0
+    for rel in rels:
+        path = storage_file_path(kind, rel)
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    return {"removed": removed}
+
+@app.get("/api/asset-classification-prompt")
+async def get_asset_classification_prompt():
+    current = load_asset_classification_prompt()
+    return {
+        "prompt": current,
+        "default_prompt": ASSET_CLASSIFICATION_PROMPT,
+        "custom": current.strip() != ASSET_CLASSIFICATION_PROMPT.strip(),
+    }
+
+@app.patch("/api/asset-classification-prompt")
+async def update_asset_classification_prompt(payload: Dict[str, str]):
+    prompt = save_asset_classification_prompt((payload or {}).get("prompt") or "")
+    return {"prompt": prompt, "custom": True}
 
 def media_preview_cache_paths(path: str, width: int):
     stat = os.stat(path)
@@ -4643,7 +7191,7 @@ def filename_from_media_url(url: str, fallback: str = "download.bin") -> str:
     return sanitize_export_filename(name or fallback, fallback)
 
 def fetch_remote_media_bytes(url: str, timeout: float = 30.0, max_bytes: int = 200 * 1024 * 1024):
-    text = str(url or "").strip()
+    text = rewrite_runninghub_file_url(str(url or "").strip())
     parsed = urllib.parse.urlparse(text)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
@@ -4931,6 +7479,29 @@ JSON 结构：
   "tags": ["综合关键词，20个以内"]
 }
 要求：只返回可解析 JSON；每个数组最多 8 项；如果不确定就省略该标签。"""
+ASSET_CLASSIFICATION_PROMPT_FILE = os.path.join(DATA_DIR, "asset_classification_prompt.txt")
+
+def load_asset_classification_prompt():
+    try:
+        if os.path.isfile(ASSET_CLASSIFICATION_PROMPT_FILE):
+            with open(ASSET_CLASSIFICATION_PROMPT_FILE, "r", encoding="utf-8-sig") as f:
+                text = f.read().strip()
+                if text:
+                    return text
+    except Exception as exc:
+        print(f"读取素材分类规则失败: {exc}")
+    return ASSET_CLASSIFICATION_PROMPT
+
+def save_asset_classification_prompt(text):
+    value = str(text or "").strip()
+    if not value:
+        raise HTTPException(status_code=400, detail="分类规则不能为空")
+    if len(value) > 20000:
+        raise HTTPException(status_code=400, detail="分类规则过长")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(ASSET_CLASSIFICATION_PROMPT_FILE, "w", encoding="utf-8") as f:
+        f.write(value)
+    return value
 
 ASSET_CLASSIFICATION_DIMENSION_NAMES = {
     "environment": "环境",
@@ -5042,10 +7613,11 @@ def _write_local_upload_classification(filename, classification):
         json.dump(normalize_asset_classification(classification), f, ensure_ascii=False, indent=2)
 
 def asset_classification_prompt(extra_prompt=""):
+    base = load_asset_classification_prompt()
     extra = str(extra_prompt or "").strip()
     if not extra:
-        return ASSET_CLASSIFICATION_PROMPT
-    return ASSET_CLASSIFICATION_PROMPT + "\n\n用户补充分类要求：\n" + extra[:4000]
+        return base
+    return base + "\n\n用户补充分类要求：\n" + extra[:4000]
 
 async def classify_image_with_provider(abs_path, provider_id="", model="", ms_model="", prompt=""):
     text, resolved_model = await caption_image_with_provider(
@@ -6128,9 +8700,13 @@ def apply_trusted_asset_prompt_index(prompt: str, image_count: int, video_count:
     return f"{text}\n{hint}" if text else hint
 
 def public_base_url() -> str:
+    # 实时读 API/.env 且文件优先：公网隧道重启后地址会变，隧道脚本只改 .env；
+    # 启动时 load_env_file 会把旧值复制进 os.environ，若 env 优先会永远读到过期地址
     value = (
+        read_api_env_value("PUBLIC_MEDIA_BASE_URL") or
         os.getenv("PUBLIC_MEDIA_BASE_URL") or
         PUBLIC_MEDIA_BASE_URL or
+        read_api_env_value("PUBLIC_BASE_URL") or
         os.getenv("PUBLIC_BASE_URL") or
         PUBLIC_BASE_URL or
         ""
@@ -6153,6 +8729,60 @@ def local_asset_public_url(value: str) -> str:
     if not base:
         return ""
     return f"{base}{urllib.parse.quote(text, safe='/:?&=%#.-_~')}{public_media_url_suffix()}"
+
+async def openai_video_proxy_public_reference_url(ref) -> str:
+    """异步生图（openai-video-proxy）的参考图公网化。
+    不走公网隧道（暴露本机服务风险高）：本地文件上传图床（Litterbox/temp.sh，72h 短链），
+    与 RS 模式同一通道；真正的公网 URL 原样透传；若手动配置了 PUBLIC_MEDIA_BASE_URL 则作为兜底。"""
+    raw = ref.get("url", "") if isinstance(ref, dict) else ref
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlsplit(text)
+    local_path = ""
+    if parsed.scheme in {"http", "https"}:
+        host = (parsed.hostname or "").lower()
+        if host in {"127.0.0.1", "localhost", "::1"} or re.match(r"^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", host):
+            local_path = urllib.parse.unquote(parsed.path or "")
+        else:
+            return text
+    elif text.startswith(("/output/", "/assets/")):
+        local_path = text
+    if local_path and output_file_from_url(local_path):
+        upload_error = ""
+        try:
+            uploaded = await upload_local_video_to_cloud(local_path)
+            url = str((uploaded or {}).get("url") or "")
+            if url.startswith(("http://", "https://")):
+                return url
+        except HTTPException as exc:
+            upload_error = str(exc.detail)
+        public_url = local_asset_public_url(local_path)
+        if public_url:
+            return public_url
+        raise HTTPException(
+            status_code=400,
+            detail=f"参考图上传图床失败，无法转成公网 URL：{upload_error[:200] or '未知错误'}。请检查网络后重试。"
+        )
+    raise HTTPException(status_code=400, detail=f"参考图不是公网 URL，无法传给上游：{text[:160]}")
+
+def openai_video_proxy_local_image_path(ref) -> str:
+    raw = ref.get("url", "") if isinstance(ref, dict) else ref
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    local_path = ""
+    if re.match(r"^https?://", text, re.I):
+        parsed = urllib.parse.urlsplit(text)
+        host = (parsed.hostname or "").lower()
+        if host in {"127.0.0.1", "localhost", "::1"} or re.match(r"^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", host):
+            local_path = urllib.parse.unquote(parsed.path or "")
+    elif text.startswith(("/output/", "/assets/")):
+        local_path = text
+    path = output_file_from_url(local_path) if local_path else None
+    if not path:
+        return ""
+    return path if content_type_for_path(path).startswith("image/") else ""
 
 def normalize_apimart_video_reference(value: str) -> str:
     text = str(value or "").strip()
@@ -6824,6 +9454,7 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
     value = image_data["value"]
     if value.startswith("/output/") or value.startswith("/assets/"):
         return value
+    value = rewrite_runninghub_file_url(value)
     try:
         timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
@@ -6840,8 +9471,39 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
                 f.write(response.content)
             return output_url_for(filename, category)
     except Exception as e:
-        print(f"保存上游图片失败: {e}")
+        print(f"保存上游图片失败: {e}; url={value}")
         return value
+
+def image_output_meta(url, source_item=None):
+    meta = {"url": url, "kind": "image"}
+    if not url:
+        return meta
+    parsed_name = os.path.basename(urllib.parse.urlparse(str(url)).path)
+    if parsed_name:
+        meta["name"] = parsed_name
+    if isinstance(source_item, dict):
+        for key in ("natural_w", "natural_h", "width", "height", "w", "h", "layout_w", "layout_h"):
+            try:
+                value = int(float(source_item.get(key) or 0))
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                meta[key] = value
+    path = output_file_from_url(url)
+    if path and os.path.exists(path):
+        try:
+            with Image.open(path) as img:
+                width, height = img.size
+            if width > 0 and height > 0:
+                meta.update({
+                    "natural_w": width,
+                    "natural_h": height,
+                    "width": width,
+                    "height": height,
+                })
+        except Exception:
+            pass
+    return meta
 
 async def save_remote_video_to_output(url, prefix="video_", category="output"):
     if not url:
@@ -6903,6 +9565,15 @@ def parse_size_pair(size):
     if not match:
         return 0, 0
     return int(match.group(1)), int(match.group(2))
+
+def snap_size_to_multiple(size, multiple=16):
+    width, height = parse_size_pair(size)
+    if not width or not height:
+        return size
+    step = max(1, int(multiple or 16))
+    snapped_w = max(step, int(math.ceil(width / step) * step))
+    snapped_h = max(step, int(math.ceil(height / step) * step))
+    return f"{snapped_w}x{snapped_h}"
 
 CHAT_RATIO_SIZE_OPTIONS = {
     "1:1": ("1024x1024", "1536x1536", "2048x2048"),
@@ -7050,23 +9721,6 @@ VOLCENGINE_RATIO_CHOICES = [
     (4, 5, "4:5"),
 ]
 
-def is_seedream_model(model, provider=None):
-    """Seedream 模型走 DMXAPI Responses API（/v1/responses），不走 /v1/images/generations"""
-    value = str(model or "").strip().lower()
-    return "seedream" in value or "doubao-seedream" in value
-
-def seedream_size(size):
-    """Seedream 支持的尺寸映射（最低 3686400 像素 ≈ 1920x1920）"""
-    raw = str(size or "").strip().lower()
-    w, h = parse_size_pair(raw)
-    if w and h:
-        if w * h < 3686400:
-            scale = (3686400 / (w * h)) ** 0.5
-            w, h = int(w * scale), int(h * scale)
-        return f"{w}x{h}"
-    # 默认 1920x1920
-    return "1920x1920"
-
 def is_volcengine_seedream_model(model):
     value = str(model or "").strip().lower()
     return "seedream" in value or "doubao-seedream" in value
@@ -7193,7 +9847,7 @@ async def generate_modelscope_provider_image(prompt, size, model, reference_imag
         raise HTTPException(status_code=400, detail="未配置 ModelScope API Key，请在 API 设置中填写。")
     width, height = parse_size_pair(size)
     refs = []
-    for ref in (reference_images or [])[:4]:
+    for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
         if not ref.get("url"):
             continue
         # 本地参考图转为 data URL；前端已生成的 data URL 保持原样，贴近旧版稳定链路。
@@ -7254,6 +9908,8 @@ def gemini_model_name(model):
 
 def gemini_endpoint_url(provider, model):
     model_name = urllib.parse.quote(gemini_model_name(model), safe="")
+    if is_apimart_provider(provider) and not str((provider or {}).get("image_generation_endpoint") or "").strip():
+        return f"https://api.apimart.ai/v1beta/models/{model_name}:generateContent"
     return provider_endpoint_url(provider, "image_generation_endpoint", f"/v1beta/models/{model_name}:generateContent")
 
 def gemini_image_config(size):
@@ -7284,7 +9940,7 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     model_name = gemini_model_name(model)
     endpoint = gemini_endpoint_url(provider, model_name)
     parts = [{"text": prompt.strip()}]
-    for ref in (reference_images or [])[:16]:
+    for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
         part = gemini_reference_part(ref)
         if part:
             parts.append(part)
@@ -7298,7 +9954,9 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0)) as client:
         response = await client.post(endpoint, headers=api_headers(provider=provider), json=body)
         response.raise_for_status()
-        raw = response.json()
+        # APIMart wraps the native Gemini body in {code, data}; unwrap it before
+        # image extraction so candidates[].content.parts[].inlineData is visible.
+        raw = unwrap_apimart_response(response.json()) if is_apimart_provider(provider) else response.json()
         return extract_image(raw), raw
 
 def volcengine_endpoint_url(provider):
@@ -7319,7 +9977,7 @@ async def generate_volcengine_provider_image(prompt, size, model, reference_imag
         "size": size,
         "response_format": "url",
     }
-    images = [volcengine_image_payload(ref) for ref in (reference_images or [])[:10]]
+    images = [volcengine_image_payload(ref) for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]]
     images = [value for value in images if value]
     if images:
         body["image"] = images
@@ -7329,34 +9987,36 @@ async def generate_volcengine_provider_image(prompt, size, model, reference_imag
         raw = response.json()
         return extract_image(raw), raw
 
-def runninghub_api_headers(provider):
-    api_key = str((provider or {}).get("api_key") or "").strip() or runninghub_api_key(provider)
+def runninghub_api_headers(provider, use_wallet=True):
+    api_key = runninghub_api_key(provider, use_wallet=use_wallet)
     if not api_key:
         raise HTTPException(status_code=400, detail="未配置 RunningHub API Key，请在 API 设置中填写。")
     return {"Authorization": bearer_auth_value(api_key), "Accept": "application/json", "Content-Type": "application/json"}
 
-def runninghub_json_headers(provider):
-    return runninghub_api_headers(provider)
+def runninghub_json_headers(provider, use_wallet=True):
+    return runninghub_api_headers(provider, use_wallet=use_wallet)
 
 def runninghub_provider():
     return get_api_provider_exact("runninghub")
 
 def runninghub_api_key(provider=None, use_wallet=False, prefer_wallet=False):
     provider = provider or runninghub_provider()
-    free_key = str((provider or {}).get("api_key") or "").strip() or os.getenv(provider_key_env(provider["id"]), "")
-    wallet_key = str((provider or {}).get("wallet_api_key") or "").strip() or os.getenv(runninghub_wallet_key_env(), "")
+    provider_id = (provider or {}).get("id") or "runninghub"
+    free_key = str((provider or {}).get("api_key") or "").strip() or provider_env_key_value(provider_id)
+    wallet_key = str((provider or {}).get("wallet_api_key") or "").strip() or runninghub_wallet_key_value()
+    if use_wallet and not wallet_key:
+        raise HTTPException(status_code=400, detail="未配置 RunningHub 账户余额 API Key。标准模型接口只能走账户余额，请在 RH 设置中填写账户余额 Key。")
     api_key = wallet_key if (use_wallet or prefer_wallet) and wallet_key else free_key
     if not api_key:
         raise HTTPException(status_code=400, detail="未配置 RunningHub API Key，请在 RH 设置中填写。")
     return api_key
 
-def runninghub_app_headers(json_body=True, use_wallet=False):
-    headers = {"Host": "www.runninghub.cn"}
-    provider = runninghub_provider()
+def runninghub_app_headers(json_body=True, use_wallet=False, provider=None):
+    provider = provider or runninghub_provider()
+    host = urllib.parse.urlsplit(str((provider or {}).get("base_url") or RUNNINGHUB_DEFAULT_BASE_URL)).netloc or "www.runninghub.ai"
+    headers = {"Host": host}
     if provider:
-        free_key = os.getenv(provider_key_env(provider["id"]), "")
-        wallet_key = os.getenv(runninghub_wallet_key_env(), "")
-        api_key = wallet_key if use_wallet and wallet_key else free_key
+        api_key = runninghub_api_key(provider, use_wallet=use_wallet)
         if api_key:
             headers["Authorization"] = bearer_auth_value(api_key)
     if json_body:
@@ -7413,6 +10073,17 @@ def runninghub_output_ext(remote, content_type=""):
         return "jpg"
     return "png"
 
+def rewrite_runninghub_file_url(url):
+    text = str(url or "")
+    if not text:
+        return text
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except Exception:
+        return text
+    target = RUNNINGHUB_FILE_HOST_REWRITES.get((parsed.netloc or "").lower())
+    return parsed._replace(netloc=target).geturl() if target else text
+
 def runninghub_extract_outputs(data):
     arr = []
     if isinstance(data, list):
@@ -7428,16 +10099,17 @@ def runninghub_extract_outputs(data):
     outputs = []
     for item in arr:
         if isinstance(item, str):
-            outputs.append(item)
+            outputs.append(rewrite_runninghub_file_url(item))
         elif isinstance(item, dict):
             url = item.get("fileUrl") or item.get("file_url") or item.get("url") or item.get("downloadUrl") or item.get("download_url")
             if isinstance(url, list):
-                outputs.extend([str(u) for u in url if u])
+                outputs.extend([rewrite_runninghub_file_url(u) for u in url if u])
             elif url:
-                outputs.append(str(url))
+                outputs.append(rewrite_runninghub_file_url(url))
     return outputs
 
 async def runninghub_store_remote_output(client, remote):
+    remote = rewrite_runninghub_file_url(remote)
     if not str(remote or "").startswith(("http://", "https://")):
         return remote
     response = await client.get(remote, follow_redirects=True)
@@ -7454,9 +10126,9 @@ def runninghub_fail_reason(raw):
     data = raw.get("data") if isinstance(raw, dict) else None
     values = []
     if isinstance(data, dict):
-        values.extend([data.get("failedReason"), data.get("failReason"), data.get("message"), data.get("error")])
+        values.extend([data.get("failedReason"), data.get("failReason"), data.get("message"), data.get("error"), data.get("errorMessage")])
     if isinstance(raw, dict):
-        values.extend([raw.get("msg"), raw.get("message"), raw.get("error")])
+        values.extend([raw.get("msg"), raw.get("message"), raw.get("error"), raw.get("errorMessage")])
     for value in values:
         if not value:
             continue
@@ -7465,7 +10137,25 @@ def runninghub_fail_reason(raw):
         if isinstance(value, dict):
             return value.get("exception_message") or value.get("message") or json.dumps(value, ensure_ascii=False)
         return str(value)
+    if isinstance(raw, dict) and raw.get("errorCode"):
+        return f"RunningHub errorCode={raw.get('errorCode')}"
     return ""
+
+def runninghub_error_detail(message, raw=None, **extra):
+    detail = {"message": str(message or "RunningHub 请求失败")}
+    detail.update({k: v for k, v in extra.items() if v not in (None, "")})
+    if raw is not None:
+        detail["raw"] = raw
+    return detail
+
+def log_runninghub_error(stage, raw=None, **extra):
+    try:
+        payload = {"stage": stage, **{k: v for k, v in extra.items() if v not in (None, "")}}
+        if raw is not None:
+            payload["raw"] = raw
+        print(f"RunningHub error: {json.dumps(payload, ensure_ascii=False)[:4000]}")
+    except Exception:
+        print(f"RunningHub error: {stage}")
 
 def runninghub_infer_workflow_field_type(field_name, field_value):
     key = f"{field_name or ''} {field_value or ''}".lower()
@@ -7521,17 +10211,42 @@ def runninghub_workflow_node_info_list(workflow_json):
     return result
 
 def runninghub_task_endpoint(provider, model):
-    model_path = str(model or "").strip().strip("/")
+    raw_model_path = str(model or "").strip()
+    model_path = raw_model_path.strip("/")
     if not model_path:
         model_path = RUNNINGHUB_DEFAULT_IMAGE_MODELS[0]
-    if model_path.startswith("/openapi/"):
-        return runninghub_endpoint_url(provider, model_path)
+    if raw_model_path.startswith("/openapi/"):
+        return runninghub_endpoint_url(provider, raw_model_path)
     if model_path.startswith("openapi/"):
         return runninghub_endpoint_url(provider, f"/{model_path}")
     return runninghub_openapi_url(provider, model_path)
 
+def runninghub_endpoint_alias_for_model(model):
+    model_id = str(model or "").strip().strip("/")
+    if not model_id:
+        return ""
+    direct = RUNNINGHUB_MODEL_ENDPOINT_ALIASES.get(model_id)
+    if direct:
+        return direct
+    lowered = model_id.lower()
+    if lowered.startswith("gpt-image-2.0/") or lowered.startswith("gpt-image-2/"):
+        if "/text-to-image-" in lowered or lowered.endswith("/text-to-image"):
+            return "rhart-image-g-2/text-to-image"
+        if "/edit-" in lowered or lowered.endswith("/edit"):
+            return "rhart-image-g-2/image-to-image"
+        if "/image-to-image-" in lowered or lowered.endswith("/image-to-image"):
+            return "rhart-image-g-2/image-to-image"
+    if lowered.startswith("nano-banana/"):
+        if "/text-to-image-" in lowered or lowered.endswith("/text-to-image"):
+            return "rhart-image-v1/text-to-image"
+        if "/edit-" in lowered or lowered.endswith("/edit"):
+            return "rhart-image-v1/edit"
+    return ""
+
 def runninghub_registry_fallback():
     image = [
+        {"name_en": "gpt-image-2.0/text-to-image-channel-low-price", "endpoint": "rhart-image-g-2/text-to-image", "output_type": "image"},
+        {"name_en": "gpt-image-2.0/edit-channel-low-price", "endpoint": "rhart-image-g-2/image-to-image", "output_type": "image"},
         {"name_en": "gpt-image-2/text-to-image-official-stable", "endpoint": "rhart-image-g-2-official/text-to-image", "output_type": "image"},
         {"name_en": "gpt-image-2/image-to-image-official-stable", "endpoint": "rhart-image-g-2-official/image-to-image", "output_type": "image"},
         {"name_en": "nano-banana/text-to-image-official-stable", "endpoint": "rhart-image-v1-official/text-to-image", "output_type": "image"},
@@ -7664,13 +10379,33 @@ def runninghub_model_id(item):
         return ""
     return str(item.get("name_en") or item.get("id") or item.get("name") or item.get("endpoint") or "").strip()
 
+def runninghub_model_display_name(item, model_id=""):
+    if not isinstance(item, dict):
+        return ""
+    raw_id = str(model_id or runninghub_model_id(item) or "").strip()
+    for key in (
+        "name_cn", "name_zh", "zh_name", "cn_name", "display_name", "displayName",
+        "title", "label", "nameCn", "nameZh", "chinese_name", "chineseName",
+    ):
+        value = re.sub(r"\s+", " ", str(item.get(key) or "").strip())
+        if value and value != raw_id:
+            return value[:160]
+    name = re.sub(r"\s+", " ", str(item.get("name") or "").strip())
+    if name and name != raw_id and not re.fullmatch(r"[A-Za-z0-9_./:-]+", name):
+        return name[:160]
+    return ""
+
 def runninghub_registry_payload(items):
     grouped = {"image": [], "chat": RUNNINGHUB_FALLBACK_CHAT_MODELS[:], "video": []}
+    model_names = {}
     all_ids = []
     for item in items or []:
         mid = runninghub_model_id(item)
         if not mid:
             continue
+        display_name = runninghub_model_display_name(item, mid)
+        if display_name:
+            model_names[mid] = display_name
         output_type = str(item.get("output_type") or item.get("outputType") or "").strip().lower()
         if output_type in ("image", "video"):
             grouped[output_type].append(mid)
@@ -7694,6 +10429,7 @@ def runninghub_registry_payload(items):
         "chat_models": grouped["chat"],
         "video_models": grouped["video"],
         "all": sorted(set(all_ids)),
+        "model_names": model_names,
         "protocol": "runninghub",
     }
 
@@ -7714,12 +10450,20 @@ async def runninghub_model_definition(provider, model):
         mid = runninghub_model_id(item)
         endpoint = str(item.get("endpoint") or "").strip().strip("/")
         if requested and requested in {mid, endpoint, f"/openapi/v2/{endpoint}", f"openapi/v2/{endpoint}"}:
+            if endpoint:
+                return item
+            alias = runninghub_endpoint_alias_for_model(mid or requested)
+            if alias:
+                patched = dict(item)
+                patched["endpoint"] = alias
+                return patched
             return item
     endpoint = requested
     if endpoint.startswith("/openapi/v2/"):
         endpoint = endpoint[len("/openapi/v2/"):]
     elif endpoint.startswith("openapi/v2/"):
         endpoint = endpoint[len("openapi/v2/"):]
+    endpoint = runninghub_endpoint_alias_for_model(requested) or endpoint
     return {"name_en": requested, "endpoint": endpoint or RUNNINGHUB_DEFAULT_IMAGE_MODELS[0], "output_type": classify_upstream_model(requested), "params": []}
 
 def runninghub_schema_options(field):
@@ -7784,6 +10528,11 @@ def runninghub_size_for_aspect(aspect_ratio, fallback="1280x720"):
         "4:3": "1024x768",
         "3:4": "768x1024",
     }.get(ratio, fallback)
+
+def runninghub_is_image_to_video(value):
+    text = str(value or "").strip().lower()
+    compact = re.sub(r"[\s_/]+", "-", text)
+    return "image-to-video" in compact or "-i2v" in compact or compact.endswith("i2v")
 
 def runninghub_apply_schema_defaults(body, params):
     for field in params or []:
@@ -7860,19 +10609,22 @@ def runninghub_extract_image(raw):
         if isinstance(results, list):
             for item in results:
                 if isinstance(item, str) and item.startswith(("http://", "https://")):
-                    return {"type": "url", "value": item}
+                    return {"type": "url", "value": rewrite_runninghub_file_url(item)}
                 if not isinstance(item, dict):
                     continue
                 if item.get("type") == "url" and item.get("value"):
-                    return {"type": "url", "value": item["value"]}
+                    return {"type": "url", "value": rewrite_runninghub_file_url(item["value"])}
                 if item.get("type") == "b64" and item.get("value"):
                     return {"type": "b64", "value": item["value"], "mime_type": item.get("mime_type") or "image/png"}
                 url = item.get("url") or item.get("fileUrl") or item.get("file_url") or item.get("download_url") or item.get("imageUrl") or item.get("image_url")
                 if isinstance(url, list) and url:
                     url = url[0]
                 if isinstance(url, str) and url:
-                    return {"type": "url", "value": url}
-    return extract_image(raw)
+                    return {"type": "url", "value": rewrite_runninghub_file_url(url)}
+    image = extract_image(raw)
+    if image.get("type") == "url":
+        image["value"] = rewrite_runninghub_file_url(image.get("value"))
+    return image
 
 async def runninghub_upload_reference(client, provider, ref):
     path = output_file_from_url(ref.get("url", ""))
@@ -7880,7 +10632,7 @@ async def runninghub_upload_reference(client, provider, ref):
         value = ref.get("url", "")
         return value if str(value).startswith(("http://", "https://")) else ""
     upload_url = runninghub_openapi_url(provider, "media/upload/binary")
-    headers = {"Authorization": bearer_auth_value(runninghub_api_key(provider)), "Accept": "application/json"}
+    headers = {"Authorization": bearer_auth_value(runninghub_api_key(provider, use_wallet=True)), "Accept": "application/json"}
     with open(path, "rb") as fh:
         files = {"file": (os.path.basename(path), fh, content_type_for_path(path))}
         response = await client.post(upload_url, headers=headers, files=files, timeout=120)
@@ -8157,7 +10909,7 @@ async def runninghub_upload_local_to_filename(client, provider, url, use_wallet=
         return raw["data"]["fileName"]
     raise HTTPException(status_code=502, detail=(raw.get("msg") if isinstance(raw, dict) else "") or f"RunningHub 上传素材失败：{raw}")
 
-async def generate_runninghub_entry_image(prompt, model, reference_images, provider, entry):
+async def generate_runninghub_entry_image(prompt, size, model, reference_images, provider, entry):
     """运行 RunningHub 工作流 / AI 应用（与智能画布一致的运行方式），返回首张图片结果。"""
     kind = entry["kind"]
     entry_id = entry["id"]
@@ -8165,9 +10917,27 @@ async def generate_runninghub_entry_image(prompt, model, reference_images, provi
     idx_map = rh_field_indexes(fields)
     use_wallet = False
     timeout = httpx.Timeout(connect=20.0, read=1800.0, write=240.0, pool=20.0)
+    aspect = runninghub_aspect_from_size(size, "")
+    resolution = runninghub_resolution_from_size(size, "")
+    width, height = parse_size_pair(size)
+    def requested_size_field_value(field):
+        names = {
+            str(field.get("fieldName") or "").strip().lower(),
+            str(field.get("fieldKey") or "").strip().lower(),
+            str(field.get("label") or "").strip().lower(),
+        }
+        if aspect and names & {"aspectratio", "aspect_ratio", "ratio"}:
+            return runninghub_schema_value(field, aspect)
+        if resolution and "resolution" in names:
+            return runninghub_schema_value(field, resolution)
+        if width and "width" in names:
+            return width
+        if height and "height" in names:
+            return height
+        return None
     async with httpx.AsyncClient(timeout=timeout) as client:
         uploaded = []
-        for ref in (reference_images or [])[:10]:
+        for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
             ref_url = ref.get("url") if isinstance(ref, dict) else ref
             if not ref_url:
                 continue
@@ -8203,7 +10973,10 @@ async def generate_runninghub_entry_image(prompt, model, reference_images, provi
             elif kind_f == "number" and field.get("random_enabled") is True:
                 node_info_list.append({"nodeId": node_id, "fieldName": field_name, "fieldValue": rh_random_field_value(field)})
             else:
-                node_info_list.append({"nodeId": node_id, "fieldName": field_name, "fieldValue": rh_default_value(field)})
+                value = requested_size_field_value(field)
+                if value is None:
+                    value = rh_default_value(field)
+                node_info_list.append({"nodeId": node_id, "fieldName": field_name, "fieldValue": value})
 
         api_key = runninghub_api_key(provider, use_wallet=use_wallet)
         if kind == "workflow":
@@ -8246,7 +11019,7 @@ async def generate_runninghub_entry_image(prompt, model, reference_images, provi
 async def generate_runninghub_provider_image(prompt, size, model, reference_images=None, provider=None):
     entry = runninghub_entry_config_from_model(provider, model)
     if entry:
-        return await generate_runninghub_entry_image(prompt, model, reference_images, provider, entry)
+        return await generate_runninghub_entry_image(prompt, size, model, reference_images, provider, entry)
     model_def = await runninghub_model_definition(provider, model)
     endpoint = runninghub_task_endpoint(provider, model_def.get("endpoint") or model)
     params = model_def.get("params") if isinstance(model_def.get("params"), list) else []
@@ -8273,7 +11046,7 @@ async def generate_runninghub_provider_image(prompt, size, model, reference_imag
         body["quality"] = runninghub_schema_value(quality_field, "medium")
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=1800.0, write=180.0, pool=20.0)) as client:
         image_urls = []
-        for ref in (reference_images or [])[:10]:
+        for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
             url = await runninghub_upload_reference(client, provider, ref)
             if url:
                 image_urls.append(url)
@@ -8319,6 +11092,7 @@ async def wait_for_runninghub_openapi_task(client, provider, task_id, output_kin
 async def generate_runninghub_video(payload, provider):
     model_def = await runninghub_model_definition(provider, payload.model)
     endpoint = runninghub_task_endpoint(provider, model_def.get("endpoint") or payload.model)
+    image_to_video = runninghub_is_image_to_video(payload.model) or runninghub_is_image_to_video(model_def.get("endpoint")) or runninghub_is_image_to_video(endpoint)
     params = model_def.get("params") if isinstance(model_def.get("params"), list) else []
     body = {"prompt": str(payload.prompt or "")}
     aspect = str(payload.aspect_ratio or "16:9").strip() or "16:9"
@@ -8342,93 +11116,69 @@ async def generate_runninghub_video(payload, provider):
     if runninghub_schema_field(params, "watermark"):
         body["watermark"] = bool(payload.watermark)
     async with httpx.AsyncClient(timeout=VIDEO_POLL_TIMEOUT) as client:
-        image_urls = []
+        image_refs = []
         for ref in (payload.images or [])[:10]:
             ref_url = getattr(ref, "url", "") or ""
             if ref_url:
                 up = await runninghub_upload_reference(client, provider, {"url": ref_url})
                 if up:
-                    image_urls.append(up)
+                    image_refs.append({"url": up, "role": str(getattr(ref, "role", "") or "").strip().lower()})
+        image_urls = [item["url"] for item in image_refs if item.get("url")]
         if image_urls:
-            image_field = runninghub_schema_field(params, "imageUrls", "imageUrl", "firstFrameImage", "lastFrameImage", "referenceImages")
-            key = str((image_field or {}).get("fieldKey") or "imageUrls")
-            if key in {"firstFrameImage", "first_frame_image"}:
-                body[key] = image_urls[0]
-                last_field = runninghub_schema_field(params, "lastFrameImage", "last_frame_image")
-                if len(image_urls) > 1 and last_field:
-                    body[str(last_field.get("fieldKey"))] = image_urls[1]
-            elif key.endswith("s") or (image_field or {}).get("multipleInputs") is True:
+            first_url = next((item["url"] for item in image_refs if item.get("role") in {"first_frame", "first"}), image_urls[0])
+            last_url = next((item["url"] for item in image_refs if item.get("role") in {"last_frame", "last"}), image_urls[1] if len(image_urls) > 1 else "")
+            first_field = runninghub_schema_field(params, "firstFrameUrl", "first_frame_url", "firstFrameImage", "first_frame_image")
+            last_field = runninghub_schema_field(params, "lastFrameUrl", "last_frame_url", "lastFrameImage", "last_frame_image")
+            if first_field and first_url:
+                body[str(first_field.get("fieldKey"))] = first_url
+            if last_field and last_url:
+                body[str(last_field.get("fieldKey"))] = last_url
+            image_field = runninghub_schema_field(params, "imageUrls", "image_urls", "imageUrl", "image_url", "referenceImages", "referenceImageUrls")
+            key = str((image_field or {}).get("fieldKey") or "")
+            if key and key in body:
+                pass
+            elif key and (key.endswith("s") or (image_field or {}).get("multipleInputs") is True):
                 body[key] = image_urls
-            else:
+            elif key:
                 body[key] = image_urls[0]
+            elif image_to_video and "firstFrameUrl" not in body:
+                body["firstFrameUrl"] = first_url
+        first_required = runninghub_schema_field(params, "firstFrameUrl", "first_frame_url", "firstFrameImage", "first_frame_image")
+        if first_required and not body.get(str(first_required.get("fieldKey") or "")):
+            raise HTTPException(status_code=400, detail="当前 RunningHub 模型是图生视频，需要连接一张首帧图片后再生成。")
+        if image_to_video and not body.get("firstFrameUrl") and not image_urls:
+            raise HTTPException(status_code=400, detail="当前 RunningHub 模型是图生视频，需要连接一张首帧图片后再生成。")
         runninghub_apply_schema_defaults(body, params)
         response = await client.post(endpoint, headers=runninghub_json_headers(provider), json=body)
         response.raise_for_status()
         raw = response.json()
         task_id = runninghub_extract_task_id(raw)
+        if not task_id:
+            fail_reason = runninghub_fail_reason(raw)
+            if fail_reason:
+                raise HTTPException(status_code=502, detail=f"RunningHub 视频接口错误：{fail_reason}")
         result = raw
         if task_id and not video_output_urls(raw):
             result = await wait_for_runninghub_openapi_task(client, provider, task_id, "video")
         urls = video_output_urls(result)
         if not urls:
-            outputs = runninghub_extract_outputs(result.get("data") if isinstance(result, dict) else result)
+            outputs = runninghub_extract_outputs(result)
             urls = [url for url in outputs if str(url).startswith(("http://", "https://", "/output/", "/assets/"))]
         if not urls:
             raise HTTPException(status_code=502, detail=f"RunningHub 视频生成成功但没有返回视频：{result}")
         local_urls = [await save_remote_video_to_output(url, prefix="rh_video_") for url in urls]
         return {"videos": local_urls, "task_id": task_id, "raw": result}
 
-async def generate_seedream_image(prompt, size, model, provider):
-    """Seedream 模型通过 DMXAPI Responses API 生图（POST /v1/responses）"""
-    base_url = str(provider.get("base_url") or AI_BASE_URL).strip().rstrip("/")
-    api_key = os.getenv(provider_key_env(provider["id"]), "")
-    if not api_key:
-        raise HTTPException(status_code=400, detail=f"未配置 {provider.get('name') or provider['id']} 的 API Key")
-    # DMXAPI auth: Authorization: {api_key}（无 Bearer 前缀）
-    headers = {"Content-Type": "application/json", "Authorization": api_key}
-    body = {
-        "model": model,
-        "input": prompt,
-        "size": seedream_size(size),
-        "output_format": "png",
-        "response_format": "url",
-        "watermark": False,
-        "stream": False,
-    }
-    url = f"{base_url}/v1/responses"
-    async with httpx.AsyncClient(timeout=600.0) as client:
-        resp = await client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        data = resp.json()
-    # 解析 markdown 中的图片 URL: ![Image N](url)
-    content = data.get("output", [])
-    if isinstance(content, list):
-        all_texts = []
-        for msg in content:
-            if isinstance(msg, dict):
-                blocks = msg.get("content", [])
-                if isinstance(blocks, list):
-                    for block in blocks:
-                        if isinstance(block, dict) and block.get("type") == "output_text":
-                            all_texts.append(str(block.get("text", "") or ""))
-        text = " ".join(all_texts)
-    else:
-        text = str(content or "")
-    image_urls = re.findall(r'!\[.*?\]\((https?://[^\s)]+)\)', text)
-    if not image_urls:
-        raw_text = str(data)[:500]
-        raise HTTPException(status_code=502, detail=f"Seedream 未返回图片：{raw_text}")
-    # 下载第一张图片并返回 bytes
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        img_resp = await client.get(image_urls[0], follow_redirects=True)
-        img_resp.raise_for_status()
-        image_data = img_resp.content
-    return image_data, data
-
-async def generate_ai_image(prompt, size, quality, model, reference_images=None, provider_id="comfly"):
+async def generate_ai_image(prompt, size, quality, model, reference_images=None, provider_id="comfly", aspect_ratio="", resolution=""):
     provider = get_api_provider(provider_id)
+    if is_tudou_provider(provider):
+        model = tudou_image_model_for_request(model)
     if provider["id"] == "modelscope":
         return await generate_modelscope_provider_image(prompt, size, model, reference_images, provider)
+    if is_codex_provider(provider):
+        return await generate_codex_provider_image(prompt, size, model, reference_images, provider)
+    if is_gemini_cli_provider(provider):
+        return await generate_gemini_cli_provider_image(prompt, size, model, reference_images, provider)
     if is_jimeng_provider(provider):
         return await generate_jimeng_provider_image(prompt, size, model, reference_images, provider)
     if is_runninghub_provider(provider):
@@ -8437,8 +11187,10 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider)
     if is_volcengine_provider(provider):
         return await generate_volcengine_provider_image(prompt, size, model, reference_images, provider)
-    if is_seedream_model(model):
-        return await generate_seedream_image(prompt, size, model, provider)
+    if is_tudou_async_image_mode(provider, model):
+        return await generate_tudou_async_image(prompt, size, quality, model, reference_images, provider, aspect_ratio, resolution)
+    if is_tudou_provider(provider) and is_tudou_grok_image_model(model):
+        return await generate_tudou_grok_image(prompt, size, model, reference_images, provider, aspect_ratio)
     is_gpt2 = is_gpt_image_2_model(model)
     is_apimart = is_apimart_provider(provider)
     # 不对 GPT 尺寸做任何缩小/拦截：用户选什么尺寸就原样发给上游；
@@ -8455,7 +11207,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
     mask_refs = [ref for ref in refs if str(ref.get("role") or "").strip().lower() == "mask" or str(ref.get("name") or "").lower().endswith("_mask.png")]
     image_refs = [ref for ref in refs if ref not in mask_refs]
     image_request_mode = effective_image_request_mode(provider, model)
-    request_timeout = httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0) if (is_gpt2 or is_apimart or image_request_mode == "openai-json") else AI_REQUEST_TIMEOUT
+    request_timeout = httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0) if (is_gpt2 or is_apimart or image_request_mode in {"openai-json", "openai-video-proxy", "openai-responses"}) else AI_REQUEST_TIMEOUT
     async with httpx.AsyncClient(timeout=request_timeout) as client:
         response = None
         async def post_openai_edits(edit_files=None):
@@ -8469,13 +11221,83 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 files=edit_files if edit_files is not None else {},
             )
 
-        if image_request_mode == "openai-json":
+        if image_request_mode == "openai-video-proxy":
+            body = {
+                "model": model,
+                "prompt": prompt,
+                "aspect_ratio": runninghub_aspect_from_size(size, "1:1"),
+            }
+            video_url = f"{base_url}/videos" if base_url.endswith("/v1") else f"{base_url}/v1/videos"
+            refs_for_proxy = image_refs[:6]
+            local_image_paths = [openai_video_proxy_local_image_path(ref) for ref in refs_for_proxy]
+            has_local_images = any(local_image_paths)
+            if has_local_images:
+                form_data = [(key, value) for key, value in body.items()]
+                for ref, local_path in zip(refs_for_proxy, local_image_paths):
+                    if local_path:
+                        continue
+                    url = await openai_video_proxy_public_reference_url(ref)
+                    if url:
+                        form_data.append(("images", url))
+                files = []
+                opened = []
+                try:
+                    for local_path in local_image_paths:
+                        if not local_path:
+                            continue
+                        fh = open(local_path, "rb")
+                        opened.append(fh)
+                        files.append(("images", (os.path.basename(local_path), fh, content_type_for_path(local_path))))
+                    response = await client.post(
+                        video_url,
+                        headers=api_headers(json_body=False, provider=provider, model=model),
+                        data=form_data,
+                        files=files,
+                    )
+                finally:
+                    for fh in opened:
+                        fh.close()
+            else:
+                if refs_for_proxy:
+                    body["images"] = [await openai_video_proxy_public_reference_url(ref) for ref in refs_for_proxy]
+                response = await httpx_request_with_transient_retries(
+                    client,
+                    "POST",
+                    video_url,
+                    attempts=2,
+                    headers=api_headers(provider=provider, model=model),
+                    json=body,
+                )
+        elif image_request_mode == "openai-responses":
+            tool = {"type": "image_generation"}
+            tool["action"] = "edit" if image_refs else "generate"
+            if size and str(size).strip().lower() != "auto":
+                tool["size"] = responses_proxy_tool_size(size)
+            if quality:
+                tool["quality"] = quality
+            size_instruction = responses_image_size_instruction(size)
+            input_text = f"{size_instruction}\n\n{prompt}" if size_instruction else prompt
+            content = [{"type": "input_text", "text": input_text}]
+            force_public_refs = bool(locked_recommended_provider_rule(provider.get("id"), provider.get("name"), base_url))
+            for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]:
+                image_url = await responses_input_image_url(ref, require_public_url=force_public_refs)
+                if image_url:
+                    content.append({"type": "input_image", "image_url": image_url})
+            body = {
+                "model": model,
+                "input": [{"role": "user", "content": content}],
+                "tools": [tool],
+                "tool_choice": {"type": "image_generation"},
+            }
+            responses_url = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/responses")
+            response = await post_openai_responses(client, responses_url, api_headers(provider=provider, model=model), body)
+        elif image_request_mode == "openai-json":
             # Agnes 等“OpenAI JSON 图片接口”统一走 /images/generations：
             # 不使用 /images/edits，不传顶层 response_format/n/quality；
             # 文生图只传 extra_body.response_format，图生图把参考图放进 extra_body.image。
             extra_body = {"response_format": "url"}
             if image_refs:
-                extra_body["image"] = [reference_to_data_url(ref, max_size=1536) for ref in image_refs[:16]]
+                extra_body["image"] = [reference_to_data_url(ref, max_size=1536) for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]]
             body = {"model": model, "prompt": prompt, "size": size, "extra_body": extra_body}
             response = await client.post(gen_url, headers=api_headers(provider=provider, model=model), json=body)
         elif is_apimart:
@@ -8491,7 +11313,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 "official_fallback": False,
             }
             if image_refs:
-                body["image_urls"] = [reference_to_data_url(ref, max_size=1536) for ref in image_refs[:16]]
+                body["image_urls"] = [reference_to_data_url(ref, max_size=1536) for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]]
             response = await client.post(gen_url, headers=api_headers(provider=provider, model=model), json=body)
         elif is_gpt2 and not image_refs and not mask_refs:
             body = {"model": model, "prompt": prompt, "size": size}
@@ -8508,7 +11330,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
             edit_failed_status = None
             edit_failed_text = ""
             try:
-                for ref in image_refs[:4]:
+                for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]:
                     path = output_file_from_url(ref.get("url", ""))
                     if not path:
                         continue
@@ -8542,7 +11364,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         detail=f"GPT-Image-2 编辑接口 /images/edits 调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重试，避免上游可能已扣费后再次请求。"
                     )
                 print(f"/images/edits failed ({edit_failed_status}): {edit_failed_text[:200]} → 回退到 /images/generations + image:[] JSON")
-                image_payload = [reference_to_data_url(ref, max_size=1536) for ref in image_refs[:4]]
+                image_payload = [reference_to_data_url(ref, max_size=1536) for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]]
                 body = {
                     "model": model, "prompt": prompt, "size": size,
                     "response_format": "url", "n": 1,
@@ -8571,7 +11393,16 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
         raw = response.json()
         try:
             return extract_image(raw), raw
-        except HTTPException:
+        except HTTPException as exc:
+            if image_request_mode == "openai-responses":
+                fallback_image = responses_output_text_image(raw)
+                if fallback_image:
+                    return fallback_image, raw
+                try:
+                    print(f"RS 响应中没有图片，原始返回（截断）：{json.dumps(raw, ensure_ascii=False)[:800]}")
+                except Exception:
+                    pass
+                raise HTTPException(status_code=502, detail=responses_no_image_detail(raw) or exc.detail)
             task_id = extract_task_id(raw)
             if not task_id:
                 raise
@@ -8722,6 +11553,13 @@ def parse_agent_decision(raw_text, message, refs, has_previous_image):
 async def decide_chat_agent_action(payload, conversation, refs):
     has_previous_image = bool(latest_chat_image_refs(conversation, 1))
     fallback = heuristic_agent_decision(payload.message, refs, has_previous_image)
+    provider_cfg = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
+    if is_codex_provider(provider_cfg):
+        fallback["router_model"] = selected_model(payload.model, (provider_cfg.get("chat_models") or CODEX_DEFAULT_CHAT_MODELS)[0])
+        return fallback
+    if is_gemini_cli_provider(provider_cfg):
+        fallback["router_model"] = selected_model(payload.model, (provider_cfg.get("chat_models") or GEMINI_CLI_DEFAULT_CHAT_MODELS)[0])
+        return fallback
     chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
     history = conversation["messages"][-MAX_HISTORY_MESSAGES:]
     custom_system_prompt = str(getattr(payload, "system_prompt", "") or "").strip()
@@ -8750,7 +11588,6 @@ async def decide_chat_agent_action(payload, conversation, refs):
         )
     })
     try:
-        provider_cfg = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
         async with httpx.AsyncClient(timeout=AI_REQUEST_TIMEOUT) as client:
             req_body = {"model": model, "messages": upstream_messages}
             if is_apimart_provider(provider_cfg):
@@ -8771,8 +11608,34 @@ async def decide_chat_agent_action(payload, conversation, refs):
         return fallback
 
 async def build_chat_text_reply(payload, conversation):
-    chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
     provider_cfg = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
+    if is_codex_provider(provider_cfg):
+        model = selected_model(payload.model, (provider_cfg.get("chat_models") or CODEX_DEFAULT_CHAT_MODELS)[0])
+        payload.model = model
+        text, raw = await codex_chat_text(payload, conversation["messages"][-MAX_HISTORY_MESSAGES:])
+        return {
+            "id": uuid.uuid4().hex,
+            "role": "assistant",
+            "content": text,
+            "created_at": now_ms(),
+            "model": model,
+            "raw_usage": None,
+            "raw": raw,
+        }
+    if is_gemini_cli_provider(provider_cfg):
+        model = selected_model(payload.model, (provider_cfg.get("chat_models") or GEMINI_CLI_DEFAULT_CHAT_MODELS)[0])
+        payload.model = model
+        text, raw = await gemini_cli_chat_text(payload, conversation["messages"][-MAX_HISTORY_MESSAGES:])
+        return {
+            "id": uuid.uuid4().hex,
+            "role": "assistant",
+            "content": text,
+            "created_at": now_ms(),
+            "model": model,
+            "raw_usage": None,
+            "raw": raw,
+        }
+    chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
     is_apimart = is_apimart_provider(provider_cfg)
     upstream_messages = [{"role": "system", "content": chat_system_prompt(payload)}]
     for item in conversation["messages"][-MAX_HISTORY_MESSAGES:]:
@@ -8834,6 +11697,7 @@ def view_image(filename: str, type: str = "input", subfolder: str = ""):
 
 @app.get("/api/download-output")
 def download_output(request: Request, url: str, name: str = "", inline: bool = False):
+    url = rewrite_runninghub_file_url(url)
     path = output_file_from_url(url)
     if not path:
         path = local_media_file_by_basename(filename_from_media_url(url, ""))
@@ -8861,9 +11725,6 @@ def download_output(request: Request, url: str, name: str = "", inline: bool = F
     filename = sanitize_export_filename(os.path.basename(name) if name else fallback, fallback)
     disposition = "inline" if inline else "attachment"
     headers = {"Content-Disposition": f"{disposition}; filename*=UTF-8''{urllib.parse.quote(filename)}"}
-    content_length = upstream.headers.get("content-length")
-    if content_length:
-        headers["Content-Length"] = content_length
     for key in ("content-range", "accept-ranges"):
         value = upstream.headers.get(key)
         if value:
@@ -8878,6 +11739,91 @@ def download_output(request: Request, url: str, name: str = "", inline: bool = F
             upstream.close()
 
     return StreamingResponse(stream_remote(), media_type=content_type, headers=headers, status_code=upstream.status_code)
+
+@app.post("/api/smart-canvas/minimax-export")
+async def export_minimax_timeline(payload: MiniMaxTimelineExportRequest):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(status_code=500, detail="未找到 ffmpeg，无法导出完整剪辑")
+    clips = [clip for clip in (payload.clips or []) if clip.url]
+    if not clips:
+        raise HTTPException(status_code=400, detail="时间轴里还没有可导出的视频")
+    tmpdir = tempfile.mkdtemp(prefix="minimax_timeline_")
+    try:
+        clip_sources = []
+        for clip in clips:
+            src = output_file_from_url(clip.url)
+            if not src:
+                raise HTTPException(status_code=400, detail="完整剪辑导出只支持本地生成素材")
+            clip_sources.append(src)
+        ffprobe = shutil.which("ffprobe")
+        preserve_audio = bool(ffprobe)
+        if ffprobe:
+            for src in clip_sources:
+                probe_cmd = [
+                    ffprobe, "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=index", "-of", "csv=p=0", src,
+                ]
+                probe = await asyncio.to_thread(subprocess.run, probe_cmd, capture_output=True, text=True, timeout=30)
+                if probe.returncode != 0 or not (probe.stdout or "").strip():
+                    preserve_audio = False
+                    break
+        part_paths = []
+        normalize_video = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"
+        for index, (clip, src) in enumerate(zip(clips, clip_sources)):
+            start = max(0.0, float(clip.start or 0))
+            end = float(clip.end or 0)
+            source_duration = max(0.0, float(clip.duration or 0))
+            if end <= start:
+                end = source_duration if source_duration > start else start + 0.1
+            trim_duration = max(0.1, end - start)
+            part_path = os.path.join(tmpdir, f"part_{index:03d}.mp4")
+            if preserve_audio:
+                cmd = [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", f"{start:.3f}", "-t", f"{trim_duration:.3f}", "-i", src,
+                    "-map", "0:v:0", "-map", "0:a:0", "-vf", normalize_video,
+                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                    "-movflags", "+faststart", part_path,
+                ]
+            else:
+                cmd = [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", f"{start:.3f}", "-t", f"{trim_duration:.3f}", "-i", src,
+                    "-f", "lavfi", "-t", f"{trim_duration:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    "-map", "0:v:0", "-map", "1:a:0", "-vf", normalize_video, "-shortest",
+                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                    "-movflags", "+faststart", part_path,
+                ]
+            proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=300)
+            if proc.returncode != 0:
+                raise HTTPException(status_code=500, detail=(proc.stderr or "视频裁剪失败").strip()[:300])
+            part_paths.append(part_path)
+        filename = sanitize_export_filename(payload.filename or "minimax-timeline.mp4", "minimax-timeline.mp4")
+        if not filename.lower().endswith(".mp4"):
+            filename += ".mp4"
+        output_path = output_path_for(filename, "output")
+        if len(part_paths) == 1:
+            shutil.copyfile(part_paths[0], output_path)
+        else:
+            concat_path = os.path.join(tmpdir, "concat.txt")
+            with open(concat_path, "w", encoding="utf-8") as fh:
+                for part in part_paths:
+                    safe_part = part.replace("\\", "/").replace("'", "'\\''")
+                    fh.write(f"file '{safe_part}'\n")
+            cmd = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "concat", "-safe", "0", "-i", concat_path,
+                "-c", "copy", "-movflags", "+faststart", output_path,
+            ]
+            proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=300)
+            if proc.returncode != 0:
+                raise HTTPException(status_code=500, detail=(proc.stderr or "视频拼接失败").strip()[:300])
+        return {"url": output_url_for(filename, "output"), "name": filename, "kind": "video"}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 @app.post("/api/upload")
 async def upload_image(files: List[UploadFile] = File(...)):
@@ -9119,7 +12065,7 @@ def _local_upload_item(filename):
         "id": rel,
         "file": rel,
         "name": _local_upload_display_name(rel),
-        "url": f"/assets/uploads/{urllib.parse.quote(rel, safe='/')}",
+        "url": f"/api/storage-files/local/{urllib.parse.quote(rel, safe='/')}",
         "kind": kind or "image",
         "size": size,
         "created_at": created_at,
@@ -9682,15 +12628,17 @@ async def runninghub_submit(payload: RunningHubSubmitRequest):
             response = await client.post(url, headers=runninghub_app_headers(True, payload.useWallet), json=body)
             raw = response.json()
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"提交 RunningHub 任务失败：{exc}") from exc
+            raise HTTPException(status_code=502, detail=runninghub_error_detail(f"提交 RunningHub 任务失败：{exc}", endpoint=url, webappId=webapp_id)) from exc
     if response.status_code >= 400:
-        raise HTTPException(status_code=response.status_code, detail=json.dumps(raw, ensure_ascii=False)[:800])
+        log_runninghub_error("submit-http", raw, endpoint=url, webappId=webapp_id, status=response.status_code)
+        raise HTTPException(status_code=response.status_code, detail=runninghub_error_detail(f"RunningHub HTTP {response.status_code}", raw, endpoint=url, webappId=webapp_id))
     if isinstance(raw, dict) and raw.get("code") in (0, "0"):
         task_id = raw.get("data", {}).get("taskId") if isinstance(raw.get("data"), dict) else ""
         if not task_id:
-            raise HTTPException(status_code=502, detail=f"RunningHub 未返回 taskId：{raw}")
+            raise HTTPException(status_code=502, detail=runninghub_error_detail("RunningHub 未返回 taskId", raw, endpoint=url, webappId=webapp_id))
         return {"success": True, "data": {"taskId": task_id, "raw": raw}}
-    raise HTTPException(status_code=400, detail=(raw.get("msg") if isinstance(raw, dict) else "") or f"RunningHub 提交失败：{raw}")
+    log_runninghub_error("submit-rejected", raw, endpoint=url, webappId=webapp_id)
+    raise HTTPException(status_code=400, detail=runninghub_error_detail(runninghub_fail_reason(raw) or "RunningHub 提交失败", raw, endpoint=url, webappId=webapp_id))
 
 @app.post("/api/runninghub/workflow-submit")
 async def runninghub_workflow_submit(payload: RunningHubWorkflowSubmitRequest):
@@ -9718,15 +12666,17 @@ async def runninghub_workflow_submit(payload: RunningHubWorkflowSubmitRequest):
             response = await client.post(url, headers=runninghub_app_headers(True, payload.useWallet), json=body)
             raw = response.json()
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"提交 RunningHub 工作流失败：{exc}") from exc
+            raise HTTPException(status_code=502, detail=runninghub_error_detail(f"提交 RunningHub 工作流失败：{exc}", endpoint=url, workflowId=workflow_id)) from exc
     if response.status_code >= 400:
-        raise HTTPException(status_code=response.status_code, detail=json.dumps(raw, ensure_ascii=False)[:800])
+        log_runninghub_error("workflow-submit-http", raw, endpoint=url, workflowId=workflow_id, status=response.status_code)
+        raise HTTPException(status_code=response.status_code, detail=runninghub_error_detail(f"RunningHub HTTP {response.status_code}", raw, endpoint=url, workflowId=workflow_id))
     if isinstance(raw, dict) and raw.get("code") in (0, "0"):
         task_id = raw.get("data", {}).get("taskId") if isinstance(raw.get("data"), dict) else ""
         if not task_id:
-            raise HTTPException(status_code=502, detail=f"RunningHub 工作流未返回 taskId：{raw}")
+            raise HTTPException(status_code=502, detail=runninghub_error_detail("RunningHub 工作流未返回 taskId", raw, endpoint=url, workflowId=workflow_id))
         return {"success": True, "data": {"taskId": task_id, "raw": raw}}
-    raise HTTPException(status_code=400, detail=(raw.get("msg") if isinstance(raw, dict) else "") or f"RunningHub 工作流提交失败：{raw}")
+    log_runninghub_error("workflow-submit-rejected", raw, endpoint=url, workflowId=workflow_id)
+    raise HTTPException(status_code=400, detail=runninghub_error_detail(runninghub_fail_reason(raw) or "RunningHub 工作流提交失败", raw, endpoint=url, workflowId=workflow_id))
 
 @app.get("/api/runninghub/workflow-info")
 async def runninghub_workflow_info(workflowId: str = ""):
@@ -9762,15 +12712,27 @@ async def runninghub_workflow_info(workflowId: str = ""):
 
 @app.get("/api/runninghub/workflows")
 def list_runninghub_workflows():
+    providers = load_api_providers()
+    hidden_ids = runninghub_saved_hidden_workflow_ids()
+    for provider in providers:
+        if provider.get("id") != "runninghub":
+            continue
+        for entry in provider.get("rh_workflows") or []:
+            workflow_id = runninghub_workflow_store_key(entry.get("workflowId") or entry.get("id"))
+            if workflow_id and entry.get("hidden") is True:
+                hidden_ids.add(workflow_id)
     with RUNNINGHUB_WORKFLOW_LOCK:
         store = load_runninghub_workflow_store()
-    merged = {workflow_id: cfg for workflow_id, cfg in store.items() if isinstance(cfg, dict)}
-    for provider in load_api_providers():
+    merged = {workflow_id: cfg for workflow_id, cfg in store.items() if isinstance(cfg, dict) and workflow_id not in hidden_ids}
+    for provider in providers:
         if provider.get("id") != "runninghub":
             continue
         for entry in provider.get("rh_workflows") or []:
             workflow_id = runninghub_workflow_store_key(entry.get("workflowId") or entry.get("id"))
             if not workflow_id:
+                continue
+            if entry.get("hidden") is True:
+                merged.pop(workflow_id, None)
                 continue
             provider_cfg = runninghub_provider_workflow_config(workflow_id)
             if provider_cfg:
@@ -9877,44 +12839,50 @@ def delete_runninghub_workflow(workflow_id: str):
     return {"success": True}
 
 @app.get("/api/runninghub/query")
-async def runninghub_query(taskId: str = ""):
+async def runninghub_query(taskId: str = "", useWallet: bool = False):
     task_id = str(taskId or "").strip()
     if not task_id:
         raise HTTPException(status_code=400, detail="taskId 必填")
     provider = runninghub_provider()
-    api_key = runninghub_api_key(provider)
+    api_key = runninghub_api_key(provider, use_wallet=useWallet)
     url = runninghub_endpoint_url(provider, "/task/openapi/outputs")
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=240.0, write=30.0, pool=20.0)) as client:
         try:
-            response = await client.post(url, headers=runninghub_app_headers(True), json={"apiKey": api_key, "taskId": task_id})
+            response = await client.post(url, headers=runninghub_app_headers(True, useWallet), json={"apiKey": api_key, "taskId": task_id})
             raw = response.json()
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"查询 RunningHub 任务失败：{exc}") from exc
+            raise HTTPException(status_code=502, detail=runninghub_error_detail(f"查询 RunningHub 任务失败：{exc}", endpoint=url, taskId=task_id)) from exc
         if response.status_code >= 400:
-            raise HTTPException(status_code=response.status_code, detail=json.dumps(raw, ensure_ascii=False)[:800])
+            log_runninghub_error("query-http", raw, endpoint=url, taskId=task_id, status=response.status_code)
+            raise HTTPException(status_code=response.status_code, detail=runninghub_error_detail(f"RunningHub HTTP {response.status_code}", raw, endpoint=url, taskId=task_id))
         code = raw.get("code") if isinstance(raw, dict) else None
         status = "PENDING"
         urls = []
+        image_items = []
         if code in (0, "0"):
             status = "SUCCESS"
             for remote in runninghub_extract_outputs(raw.get("data")):
                 try:
-                    urls.append(await runninghub_store_remote_output(client, remote))
+                    local_url = await runninghub_store_remote_output(client, remote)
                 except Exception:
-                    urls.append(remote)
+                    local_url = remote
+                urls.append(local_url)
+                image_items.append(image_output_meta(local_url))
         elif code in (804, "804"):
             status = "RUNNING"
         elif code in (813, "813"):
             status = "QUEUED"
         elif code in (805, "805"):
             status = "FAILED"
+            log_runninghub_error("query-failed", raw, endpoint=url, taskId=task_id, code=code)
         else:
             status = "UNKNOWN"
-        return {"success": True, "data": {"status": status, "urls": urls, "failReason": runninghub_fail_reason(raw), "code": code, "raw": raw}}
+            log_runninghub_error("query-unknown", raw, endpoint=url, taskId=task_id, code=code)
+        return {"success": True, "data": {"status": status, "urls": urls, "image_items": image_items, "failReason": runninghub_fail_reason(raw), "code": code, "raw": raw}}
 
 @app.post("/api/runninghub/upload-asset")
 async def runninghub_upload_asset(payload: RunningHubUploadAssetRequest):
-    source_url = str(payload.url or "").strip()
+    source_url = rewrite_runninghub_file_url(str(payload.url or "").strip())
     if not source_url:
         raise HTTPException(status_code=400, detail="url 必填")
     provider = runninghub_provider()
@@ -9953,6 +12921,142 @@ async def runninghub_upload_asset(payload: RunningHubUploadAssetRequest):
     if isinstance(raw, dict) and raw.get("code") in (0, "0") and isinstance(raw.get("data"), dict) and raw["data"].get("fileName"):
         return {"success": True, "data": {"fileName": raw["data"]["fileName"], "fileType": raw["data"].get("fileType") or content_type}}
     raise HTTPException(status_code=400, detail=(raw.get("msg") if isinstance(raw, dict) else "") or f"RunningHub 上传失败：{raw}")
+
+@app.get("/api/codex/status")
+async def codex_status():
+    exe = codex_cli_executable()
+    image2_exe = gpt_image_2_skill_executable()
+    if not exe:
+        return {
+            "installed": False,
+            "logged_in": False,
+            "image2_helper_installed": bool(image2_exe),
+            "image2_helper_path": image2_exe,
+            "message": "未找到 OpenAI Codex CLI，请先安装。",
+        }
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            "--version",
+            cwd=BASE_DIR,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        out_text, err_text = codex_decode_output(stdout, stderr)
+        ok = proc.returncode == 0
+        helper_message = "GPT Image 2 helper 已安装，OpenAI CLI 生图会使用 GPT Image 2。" if image2_exe else "未找到 GPT Image 2 helper，OpenAI CLI 生图不可用；已禁用 Codex 内置 $imagegen 回退。"
+        return {
+            "installed": ok,
+            "logged_in": None,
+            "version": out_text or err_text,
+            "path": exe,
+            "image2_helper_installed": bool(image2_exe),
+            "image2_helper_path": image2_exe,
+            "message": f"OpenAI Codex CLI 已安装。{helper_message} 登录状态会在首次执行 codex exec 时由 CLI 校验。" if ok else (err_text or out_text or "Codex CLI 检测失败"),
+            "raw": {"stdout": out_text, "stderr": err_text, "returncode": proc.returncode},
+        }
+    except Exception as exc:
+        return {
+            "installed": False,
+            "logged_in": False,
+            "path": exe,
+            "image2_helper_installed": bool(image2_exe),
+            "image2_helper_path": image2_exe,
+            "message": f"Codex CLI 检测失败：{exc}",
+        }
+
+@app.post("/api/codex/help")
+async def codex_help(payload: CodexHelpRequest):
+    exe = codex_cli_executable()
+    if not exe:
+        raise HTTPException(status_code=400, detail="未找到 OpenAI Codex CLI。")
+    allowed = {"", "exec", "login", "logout", "doctor", "mcp", "app", "update"}
+    command = str(payload.command or "").strip()
+    if command not in allowed:
+        raise HTTPException(status_code=400, detail="不允许的 Codex CLI 命令")
+    args = [exe]
+    if command:
+        args.append(command)
+    args.append("--help")
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=BASE_DIR,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+    out_text, err_text = codex_decode_output(stdout, stderr)
+    if proc.returncode != 0:
+        raise HTTPException(status_code=502, detail=(err_text or out_text or f"exit={proc.returncode}")[:1000])
+    return {"text": out_text or err_text, "raw": {"stdout": out_text, "stderr": err_text}}
+
+@app.get("/api/gemini-cli/status")
+async def gemini_cli_status():
+    exe = gemini_cli_executable()
+    display_name = gemini_cli_display_name(exe)
+    if not exe:
+        return {
+            "installed": False,
+            "logged_in": False,
+            "provider": "antigravity",
+            "message": "未找到 Antigravity CLI，请先安装。",
+        }
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            "--version",
+            cwd=BASE_DIR,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        out_text, err_text = codex_decode_output(stdout, stderr)
+        ok = proc.returncode == 0
+        is_agy = is_antigravity_cli(exe)
+        return {
+            "installed": ok,
+            "logged_in": None,
+            "version": out_text or err_text,
+            "path": exe,
+            "provider": "antigravity" if is_agy else "gemini",
+            "message": f"{display_name} 已安装。登录状态会在首次执行 {'agy' if is_agy else 'gemini'} 时由 CLI 校验。" if ok else (err_text or out_text or f"{display_name} 检测失败"),
+            "raw": {"stdout": out_text, "stderr": err_text, "returncode": proc.returncode},
+        }
+    except Exception as exc:
+        return {
+            "installed": False,
+            "logged_in": False,
+            "path": exe,
+            "provider": "antigravity" if is_antigravity_cli(exe) else "gemini",
+            "message": f"{display_name} 检测失败：{exc}",
+        }
+
+@app.post("/api/gemini-cli/help")
+async def gemini_cli_help(payload: GeminiCliHelpRequest):
+    exe = gemini_cli_executable()
+    if not exe:
+        raise HTTPException(status_code=400, detail="未找到 Antigravity CLI。")
+    is_agy = is_antigravity_cli(exe)
+    allowed = {"", "help", "install", "models", "plugin", "plugins", "update", "changelog"} if is_agy else {"", "help", "mcp", "extensions"}
+    command = str(payload.command or "").strip()
+    if command not in allowed:
+        raise HTTPException(status_code=400, detail=f"不允许的 {gemini_cli_display_name(exe)} 命令")
+    args = [exe]
+    if command:
+        args.append(command)
+    args.append("--help")
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=BASE_DIR,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+    out_text, err_text = codex_decode_output(stdout, stderr)
+    if proc.returncode != 0:
+        raise HTTPException(status_code=502, detail=(err_text or out_text or f"exit={proc.returncode}")[:1000])
+    return {"text": out_text or err_text, "raw": {"stdout": out_text, "stderr": err_text}}
 
 @app.get("/api/jimeng/status")
 async def jimeng_status():
@@ -10131,6 +13235,7 @@ async def save_providers(payload: List[ApiProviderPayload]):
         provider = normalize_provider(item.dict(exclude={"api_key"}))
         if provider["id"] == "runninghub":
             provider = preserve_runninghub_hidden_overrides(provider)
+            prune_runninghub_workflow_store_for_provider(provider)
         if any(existing["id"] == provider["id"] for existing in providers):
             raise HTTPException(status_code=400, detail=f"API 平台 ID 重复：{provider['id']}")
         providers.append(provider)
@@ -10176,6 +13281,9 @@ async def save_providers(payload: List[ApiProviderPayload]):
         for i, p in enumerate(providers):
             p["primary"] = (i == winner)
     save_api_providers(providers)
+    runninghub_provider = next((item for item in providers if item.get("id") == "runninghub"), None)
+    if runninghub_provider:
+        sync_runninghub_provider_workflows_to_static_template(runninghub_provider)
     if env_updates:
         update_env_values(env_updates)
         reload_env_globals()   # 立即将最新 env 值同步回模块全局变量，无需重启
@@ -10232,7 +13340,7 @@ def api_key_from_payload(payload, protocol: str = ""):
             value = os.getenv(runninghub_wallet_key_env(), "")
             if value:
                 return value
-        value = os.getenv(provider_key_env(provider_id), "")
+        value = provider_env_key_value(provider_id)
         if value:
             return value
     if protocol == "volcengine":
@@ -10256,17 +13364,16 @@ def upstream_model_headers(api_key: str, protocol: str):
     return {"Authorization": bearer_auth_value(api_key), "Accept": "application/json"}
 
 def volcengine_default_model_payload(status=200, message="", raw=None):
-    models = VOLCENGINE_DEFAULT_VIDEO_MODELS[:]
     return {
         "ok": True,
         "protocol": "volcengine",
         "status": status,
-        "message": message or "方舟任务接口可用，模型列表接口未返回模型，已使用默认 Seedance 模型。",
-        "model_count": len(models),
+        "message": message or "方舟任务接口可用，模型列表接口未返回模型。请按实际方舟控制台模型名称手动填写视频模型。",
+        "model_count": 0,
         "image_models": [],
         "chat_models": [],
-        "video_models": models,
-        "all": models,
+        "video_models": [],
+        "all": [],
         "raw": raw,
     }
 
@@ -10343,6 +13450,7 @@ async def probe_openai_models_endpoint(client, base_url: str, api_key: str):
     if response.status_code < 300:
         grouped, ids = parse_upstream_models(raw, "openai") if isinstance(raw, dict) else ({"image": [], "chat": [], "video": []}, [])
         grouped, ids = apply_agnes_model_defaults(base_url, grouped, ids)
+        grouped = apply_locked_recommended_model_rules(base_url, grouped)
         return True, {
             "status": response.status_code,
             "message": f"OpenAI 兼容模型列表端点可用{f'，找到 {len(ids)} 个模型' if ids else ''}",
@@ -10431,6 +13539,24 @@ def apply_agnes_model_defaults(base_url, grouped, ids):
 async def test_provider_connection(payload: TestConnectionPayload):
     """测试请求地址是否可用：调上游 /v1/models。验证通过时同时把模型清单按类别返回，避免再调一次拉取接口。"""
     protocol = protocol_from_payload(payload)
+    if protocol == "codex":
+        status = await codex_status()
+        payload_models = codex_models_payload(raw={"status": status})
+        payload_models.update({
+            "ok": bool(status.get("installed")),
+            "status": 200 if status.get("installed") else 0,
+            "message": status.get("message") or ("OpenAI Codex CLI 可用" if status.get("installed") else "未找到 OpenAI Codex CLI"),
+        })
+        return payload_models
+    if protocol == "gemini-cli":
+        status = await gemini_cli_status()
+        payload_models = gemini_cli_models_payload(raw={"status": status})
+        payload_models.update({
+            "ok": bool(status.get("installed")),
+            "status": 200 if status.get("installed") else 0,
+            "message": status.get("message") or ("Antigravity CLI 可用" if status.get("installed") else "未找到 Antigravity CLI"),
+        })
+        return payload_models
     if protocol == "jimeng":
         status = await jimeng_status()
         return {
@@ -10484,17 +13610,18 @@ async def test_provider_connection(payload: TestConnectionPayload):
                 if protocol == "volcengine":
                     detected, probe = await probe_volcengine_auto_detect(client, base_url, api_key)
                     if detected:
-                        message = f"{probe.get('message') or '方舟任务接口可达'}；但 /api/v3/models 不可用，已使用默认 Seedance 模型。"
+                        message = f"{probe.get('message') or '方舟任务接口可达'}；但 /api/v3/models 不可用。请按实际方舟控制台模型名称手动填写视频模型。"
                         return volcengine_default_model_payload(status=probe.get("status") or resp.status_code, message=message, raw={"models_error": resp.text[:300], **(probe.get("raw") or {})})
                 elif protocol == "openai":
                     detected, probe = await probe_volcengine_auto_detect(client, base_url, api_key)
                     if detected:
-                        message = f"{probe.get('message') or '检测到方舟/Ark 兼容入口'}；OpenAI /v1/models 不可用，已自动切换为方舟协议并使用默认 Seedance 模型。"
+                        message = f"{probe.get('message') or '检测到方舟/Ark 兼容入口'}；OpenAI /v1/models 不可用，已自动切换为方舟协议。请按实际方舟控制台模型名称手动填写视频模型。"
                         return volcengine_default_model_payload(status=probe.get("status") or resp.status_code, message=message, raw={"models_error": resp.text[:300], **(probe.get("raw") or {})})
                 return {"ok": False, "status": resp.status_code, "message": resp.text[:300]}
             data = resp.json() if resp.text else {}
             grouped, ids = parse_upstream_models(data, protocol)
             grouped, ids = apply_agnes_model_defaults(base_url, grouped, ids)
+            grouped = apply_locked_recommended_model_rules(base_url, grouped)
             if protocol == "volcengine" and not ids:
                 detected, probe = await probe_volcengine_auto_detect(client, base_url, api_key)
                 if detected:
@@ -10515,7 +13642,7 @@ async def test_provider_connection(payload: TestConnectionPayload):
                 async with httpx.AsyncClient(timeout=15) as client:
                     detected, probe = await probe_volcengine_auto_detect(client, base_url, api_key)
                     if detected:
-                        message = f"{probe.get('message') or '方舟任务接口可达'}；但模型列表请求失败，已使用默认 Seedance 模型。"
+                        message = f"{probe.get('message') or '方舟任务接口可达'}；但模型列表请求失败。请按实际方舟控制台模型名称手动填写视频模型。"
                         return volcengine_default_model_payload(status=probe.get("status") or 0, message=message, raw={"models_error": str(e)[:300], **(probe.get("raw") or {})})
             except Exception:
                 pass
@@ -10526,12 +13653,31 @@ async def probe_async_endpoint(payload: TestConnectionPayload):
     """验证异步协议：用假 task_id 请求 GET /v1/tasks/{fake_id}。
     收到 400 Invalid task ID = 端点存在且 Key 有效；401/403 = Key 无效；404/连接失败 = 不支持异步端点。"""
     base_url = (payload.base_url or "").strip().rstrip("/")
+    protocol = protocol_from_payload(payload)
+    if protocol == "codex":
+        status = await codex_status()
+        return {
+            "ok": bool(status.get("installed")),
+            "protocol": "codex",
+            "status_code": 200 if status.get("installed") else 0,
+            "message": status.get("message") or "OpenAI Codex CLI 本机检测完成",
+            "raw": status,
+        }
+    if protocol == "gemini-cli":
+        status = await gemini_cli_status()
+        return {
+            "ok": bool(status.get("installed")),
+            "protocol": "gemini-cli",
+            "status_code": 200 if status.get("installed") else 0,
+            "message": status.get("message") or "Antigravity CLI 本机检测完成",
+            "raw": status,
+        }
     if not base_url:
         raise HTTPException(status_code=400, detail="请先填写请求地址")
-    protocol = protocol_from_payload(payload)
     api_key = api_key_from_payload(payload, protocol)
     if not api_key:
         raise HTTPException(status_code=400, detail="请先填写或保存 API Key")
+    is_tudou_async = is_tudou_base_url(base_url)
     if protocol == "volcengine":
         try:
             async with httpx.AsyncClient(timeout=15) as client:
@@ -10581,6 +13727,17 @@ async def probe_async_endpoint(payload: TestConnectionPayload):
                 else:
                     err_msg = str(err).lower()
             # 400 + "invalid task id" → 端点存在，Key 有效
+            if is_tudou_async and sc == 400:
+                # 土豆对不存在的 task_id 可能使用不同的 400 错误字段；只要不是
+                # 401/403，400 已证明请求命中了异步任务端点且认证通过。
+                return {
+                    "ok": True,
+                    "protocol": "openai",
+                    "image_request_mode": "tudou-async",
+                    "status_code": sc,
+                    "message": "土豆 GPT-Image-2 异步任务端点可用，API Key 已通过认证",
+                    "raw": body,
+                }
             if sc == 400 and "invalid task id" in err_msg:
                 return {"ok": True, "protocol": "apimart", "status_code": sc, "message": "APIMart 异步任务端点可用，API Key 已通过认证", "raw": body}
 
@@ -10601,11 +13758,39 @@ async def probe_async_endpoint(payload: TestConnectionPayload):
             else:
                 async_probe["message"] = f"/v1/tasks/ 服务端错误 {sc}"
 
+            if is_tudou_async:
+                return {
+                    "ok": sc < 400,
+                    "protocol": "openai",
+                    "image_request_mode": "tudou-async" if sc < 400 else "openai",
+                    "status_code": sc,
+                    "message": async_probe["message"] or "土豆 GPT-Image-2 异步任务端点验证完成",
+                    "raw": body,
+                }
+
             if protocol == "apimart":
                 return {"ok": False, "protocol": "apimart", "status_code": sc, "message": async_probe["message"], "raw": body}
 
             openai_ok, openai_probe = await probe_openai_models_endpoint(client, base_url, api_key)
             if not openai_ok and protocol == "openai":
+                # /v1/models 不可用，先确认是不是“没实现 models 接口的 OpenAI 兼容站”：探一下 /v1/chat/completions。
+                # 可达就判定为 OpenAI 兼容（很多网关不暴露 /v1/models），避免被下面的方舟探测（404 也算可达）误判成方舟。
+                compat_ok, compat_probe = await probe_openai_compat_bearer_endpoint(client, base_url, api_key)
+                # 仅当 /v1/chat/completions 确实存在（返回 2xx 或我们发空 messages 触发的 400 等，而非 404 路径不存在）
+                # 才判为 OpenAI 兼容；404 说明该路径不存在，留给后面的方舟探测。
+                if compat_ok and (compat_probe.get("status") or 0) != 404:
+                    return {
+                        "ok": True,
+                        "protocol": "openai",
+                        "status_code": compat_probe.get("status") or openai_probe.get("status") or sc,
+                        "message": "OpenAI 兼容入口可达（该站未提供 /v1/models，模型请手动填写）",
+                        "raw": {"async_probe": async_probe, "openai_probe": openai_probe.get("raw"), "openai_compat_probe": compat_probe.get("raw")},
+                        "model_count": 0,
+                        "image_models": [],
+                        "chat_models": [],
+                        "video_models": [],
+                        "all": [],
+                    }
                 detected, volc_probe = await probe_volcengine_auto_detect(client, base_url, api_key)
                 if detected:
                     return {
@@ -10634,6 +13819,16 @@ async def probe_async_endpoint(payload: TestConnectionPayload):
 async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str = "openai", image_request_mode: str = "openai"):
     """从上游模型列表端点拉取模型，并按名称做轻量分类。"""
     protocol = protocol if protocol in SUPPORTED_PROVIDER_PROTOCOLS else "openai"
+    if protocol == "codex":
+        status = await codex_status()
+        payload = codex_models_payload(raw={"status": status})
+        payload["message"] = status.get("message") or payload["message"]
+        return payload
+    if protocol == "gemini-cli":
+        status = await gemini_cli_status()
+        payload = gemini_cli_models_payload(raw={"status": status})
+        payload["message"] = status.get("message") or payload["message"]
+        return payload
     if protocol == "jimeng":
         return {
             "total": len(JIMENG_DEFAULT_IMAGE_MODELS) + len(JIMENG_DEFAULT_VIDEO_MODELS),
@@ -10671,7 +13866,7 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
                     if detected:
                         payload = volcengine_default_model_payload(
                             status=probe.get("status") or resp.status_code,
-                            message=f"{probe.get('message') or '方舟任务接口可达'}；但 /api/v3/models 不可用，已使用默认 Seedance 模型。",
+                            message=f"{probe.get('message') or '方舟任务接口可达'}；但 /api/v3/models 不可用。请按实际方舟控制台模型名称手动填写视频模型。",
                             raw={"models_error": resp.text[:300], **(probe.get("raw") or {})},
                         )
                         return {
@@ -10689,7 +13884,7 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
                     if detected:
                         payload = volcengine_default_model_payload(
                             status=probe.get("status") or resp.status_code,
-                            message=f"{probe.get('message') or '检测到方舟/Ark 兼容入口'}；OpenAI /v1/models 不可用，已自动切换为方舟协议并使用默认 Seedance 模型。",
+                            message=f"{probe.get('message') or '检测到方舟/Ark 兼容入口'}；OpenAI /v1/models 不可用，已自动切换为方舟协议。请按实际方舟控制台模型名称手动填写视频模型。",
                             raw={"models_error": resp.text[:300], **(probe.get("raw") or {})},
                         )
                         return {
@@ -10712,7 +13907,7 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
                     if detected:
                         payload = volcengine_default_model_payload(
                             status=probe.get("status") or 0,
-                            message=f"{probe.get('message') or '方舟任务接口可达'}；但模型列表请求失败，已使用默认 Seedance 模型。",
+                            message=f"{probe.get('message') or '方舟任务接口可达'}；但模型列表请求失败。请按实际方舟控制台模型名称手动填写视频模型。",
                             raw={"models_error": str(e)[:300], **(probe.get("raw") or {})},
                         )
                         return {
@@ -10730,6 +13925,7 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
         raise HTTPException(status_code=502, detail=f"请求上游模型列表失败：{e}")
     grouped, ids = parse_upstream_models(raw, protocol)
     grouped, ids = apply_agnes_model_defaults(base_url, grouped, ids)
+    grouped = apply_locked_recommended_model_rules(base_url, grouped)
     if protocol == "volcengine" and not ids:
         payload = volcengine_default_model_payload(raw=raw)
         return {
@@ -10761,9 +13957,13 @@ async def fetch_upstream_models_from_payload(payload: TestConnectionPayload):
 async def fetch_upstream_models(provider_id: str):
     """从已保存的上游 OpenAI 兼容接口拉取 /v1/models 列表，按名称智能分类为 image/chat/video。"""
     provider = get_api_provider_exact(provider_id)
+    if is_codex_provider(provider):
+        return await fetch_models_from_upstream("", "", "codex", provider.get("image_request_mode") or "openai")
+    if is_gemini_cli_provider(provider):
+        return await fetch_models_from_upstream("", "", "gemini-cli", provider.get("image_request_mode") or "openai")
     api_key = os.getenv(runninghub_wallet_key_env(), "") if provider["id"] == "runninghub" else ""
     if not api_key:
-        api_key = os.getenv(provider_key_env(provider["id"]), "")
+        api_key = provider_env_key_value(provider["id"])
     if not api_key:
         raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider_id} 未配置 API Key")
     return await fetch_models_from_upstream(provider.get("base_url") or "", api_key, provider_protocol(provider), provider.get("image_request_mode") or "openai")
@@ -10772,27 +13972,52 @@ async def build_online_image_result(payload: OnlineImageRequest):
     provider = get_api_provider(payload.provider_id)
     default_model = (provider.get("image_models") or [IMAGE_MODEL])[0]
     model = selected_model(payload.model, default_model)
+    request_size = snap_size_to_multiple(payload.size, 16)
     refs = [ref.dict() for ref in payload.reference_images if ref.url]
     image_refs = image_references(refs)
     count = max(1, min(8, int(payload.n or 1)))
+    operation = str(payload.operation or "").strip().lower()
+    if operation == "upscale":
+        if not is_jimeng_provider(provider):
+            raise HTTPException(status_code=400, detail="图片放大目前仅支持即梦（Dreamina）平台")
+        if not image_refs:
+            raise HTTPException(status_code=400, detail="请先选择要放大的图片")
+        count = 1
     async def generate_one():
-        image_data, raw_item = await generate_ai_image(payload.prompt, payload.size, payload.quality, model, image_refs, provider["id"])
-        local_url = await save_ai_image_to_output(image_data, prefix="online_")
-        return local_url, raw_item
+        if operation == "upscale":
+            image_data, raw_item = await generate_jimeng_upscale_image(image_refs, payload.resolution_type)
+        else:
+            image_data, raw_item = await generate_ai_image(
+                payload.prompt, request_size, payload.quality, model, image_refs, provider["id"],
+                payload.aspect_ratio, payload.resolution,
+            )
+        try:
+            image_items = extract_images(raw_item) if isinstance(raw_item, dict) else [image_data]
+        except HTTPException:
+            image_items = [image_data]
+        local_urls = []
+        local_items = []
+        for item in image_items:
+            local_url = await save_ai_image_to_output(item, prefix="online_")
+            if local_url:
+                local_urls.append(local_url)
+                local_items.append(image_output_meta(local_url, item))
+        return local_urls, local_items, raw_item
     try:
         generated = await asyncio.gather(*(generate_one() for _ in range(count)))
     except httpx.HTTPStatusError as exc:
-        log_net_error(f"生图 HTTP状态错误 provider={provider.get('id')} model={model} size={payload.size}", exc)
+        log_net_error(f"生图 HTTP状态错误 provider={provider.get('id')} model={model} size={request_size}", exc)
         text = exc.response.text or ''
-        friendly = friendly_image_error_detail(text, payload.size, model)
+        friendly = friendly_image_error_detail(text, request_size, model)
         detail = friendly or f"上游生图接口错误：{text[:300]}"
         raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
     except httpx.HTTPError as exc:
         log_net_error(f"生图 网络/TLS错误 provider={provider.get('id')} model={model}", exc)
         raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{exc}") from exc
 
-    local_urls = [url for url, _raw in generated if url]
-    raw = generated[0][1] if generated else {}
+    local_urls = [url for urls, _items, _raw in generated for url in (urls or []) if url]
+    local_items = [item for _urls, items, _raw in generated for item in (items or []) if item.get("url")]
+    raw = generated[0][2] if generated else {}
     if not local_urls:
         provider_name = provider.get("name") or provider["id"]
         raw_text = json.dumps(raw, ensure_ascii=False)[:800] if isinstance(raw, (dict, list)) else str(raw)[:800]
@@ -10800,6 +14025,7 @@ async def build_online_image_result(payload: OnlineImageRequest):
     result = {
         "prompt": payload.prompt,
         "images": local_urls,
+        "image_items": local_items,
         "timestamp": time.time(),
         "type": "online",
         "model": model,
@@ -10807,7 +14033,7 @@ async def build_online_image_result(payload: OnlineImageRequest):
         "provider_name": provider.get("name") or provider["id"],
         "task_id": extract_task_id(raw) if isinstance(raw, dict) else None,
         "request_id": raw.get("id") if isinstance(raw, dict) else None,
-        "params": {"provider_id": provider["id"], "model": model, "size": payload.size, "quality": payload.quality, "n": count, "reference_images": refs},
+        "params": {"provider_id": provider["id"], "model": model, "size": request_size, "requested_size": payload.size, "quality": payload.quality, "n": count, "reference_images": refs},
         "raw_usage": raw.get("usage") if isinstance(raw, dict) else None,
     }
     save_to_history(result)
@@ -10819,10 +14045,355 @@ async def build_online_image_result(payload: OnlineImageRequest):
 async def online_image(payload: OnlineImageRequest):
     return await build_online_image_result(payload)
 
+# Midjourney is intentionally kept outside the generic image-generation flow.
+# APIMart exposes it as a task API with its own action endpoints, which does not
+# match either OpenAI images or Gemini image responses.
+APIMART_MIDJOURNEY_API_ROOT = "https://api.apimart.ai"
+MIDJOURNEY_SPEEDS = {"relax", "fast", "turbo"}
+MIDJOURNEY_ACTION_PATHS = {
+    "upscale": "/v1/midjourney/generations/upscale",
+    "variation": "/v1/midjourney/generations/variation",
+    "low_variation": "/v1/midjourney/generations/low-variation",
+    "high_variation": "/v1/midjourney/generations/high-variation",
+    "reroll": "/v1/midjourney/generations/reroll",
+    "zoom": "/v1/midjourney/generations/zoom",
+    "pan": "/v1/midjourney/generations/pan",
+    "inpaint": "/v1/midjourney/generations/inpaint",
+    "remix_subtle": "/v1/midjourney/generations/remix-subtle",
+    "remix_strong": "/v1/midjourney/generations/remix-strong",
+}
+
+def apimart_midjourney_provider(provider_id: str):
+    provider = get_api_provider_exact(provider_id)
+    if not is_apimart_provider(provider):
+        raise HTTPException(status_code=400, detail="Midjourney 节点仅支持已配置为 APIMart 协议的平台。")
+    # This also validates the configured key, while all MJ requests below keep
+    # using APIMart's official host instead of inheriting a custom image URL.
+    api_headers(provider=provider)
+    return provider
+
+def midjourney_response_data(raw):
+    if not isinstance(raw, dict):
+        return {}
+    data = raw.get("data")
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list):
+        return next((item for item in data if isinstance(item, dict)), raw)
+    return raw
+
+def midjourney_task_id(raw):
+    data = midjourney_response_data(raw)
+    for key in ("task_id", "taskId", "id"):
+        value = str(data.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+def midjourney_task_status(raw):
+    data = midjourney_response_data(raw)
+    return str(data.get("status") or data.get("task_status") or "").strip().upper()
+
+def midjourney_error_detail(raw, fallback="Midjourney 请求失败"):
+    data = midjourney_response_data(raw)
+    error = data.get("error") if isinstance(data.get("error"), dict) else {}
+    return str(
+        error.get("message")
+        or data.get("message")
+        or data.get("fail_reason")
+        or (raw.get("message") if isinstance(raw, dict) else "")
+        or fallback
+    )
+
+def midjourney_remote_images(raw):
+    data = midjourney_response_data(raw)
+    values = data.get("image_urls") or data.get("imageUrls") or []
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        values = []
+    urls = [str(value or "").strip() for value in values if str(value or "").strip()]
+    if not urls:
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        result_images = result.get("images") if isinstance(result.get("images"), list) else []
+        for item in result_images:
+            value = str((item or {}).get("url") if isinstance(item, dict) else item or "").strip()
+            if value:
+                urls.append(value)
+    if not urls:
+        for key in ("image_url", "imageUrl", "grid_image_url", "gridImageUrl"):
+            value = str(data.get(key) or "").strip()
+            if value:
+                urls.append(value)
+    return list(dict.fromkeys(urls))
+
+async def midjourney_reference_urls(reference_images):
+    urls = []
+    for ref in (reference_images or [])[:4]:
+        value = str((ref or {}).get("url") or "").strip()
+        if value.startswith(("http://", "https://", "data:image/")):
+            urls.append(value)
+            continue
+        data_url = reference_to_data_url(ref, max_size=1536)
+        if data_url.startswith("data:image/"):
+            urls.append(data_url)
+    return urls
+
+async def midjourney_modal_mask_url(reference):
+    """Convert this canvas's white edit-mask convention to APIMart's alpha mask.
+    Existing remote masks are treated as already compliant; locally generated
+    `role=mask` images have white editable pixels and are inverted to transparent.
+    """
+    if not reference:
+        return ""
+    ref = reference.dict() if isinstance(reference, AIReference) else dict(reference)
+    value = str(ref.get("url") or "").strip()
+    if value.startswith(("http://", "https://")):
+        return value
+    data_url = reference_to_data_url(ref, max_size=2048)
+    if not data_url.startswith("data:image/"):
+        return ""
+    try:
+        _header, encoded = data_url.split(",", 1)
+        with Image.open(BytesIO(base64.b64decode(encoded))) as image:
+            luminance = ImageOps.exif_transpose(image).convert("L")
+            rgba = Image.new("RGBA", luminance.size, (255, 255, 255, 255))
+            rgba.putalpha(ImageOps.invert(luminance))
+            out = BytesIO()
+            rgba.save(out, format="PNG")
+        return f"data:image/png;base64,{base64.b64encode(out.getvalue()).decode('ascii')}"
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取 Midjourney 遮罩图片：{exc}") from exc
+
+async def apimart_midjourney_request(provider, path, body):
+    timeout = httpx.Timeout(connect=20.0, read=180.0, write=120.0, pool=20.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        response = await client.post(
+            f"{APIMART_MIDJOURNEY_API_ROOT}{path}",
+            headers=api_headers(provider=provider),
+            json=body,
+        )
+    try:
+        raw = response.json()
+    except ValueError:
+        raw = {"message": response.text[:500]}
+    if response.status_code >= 400:
+        raise HTTPException(status_code=response.status_code, detail=midjourney_error_detail(raw, f"Midjourney 接口错误（{response.status_code}）"))
+    task_id = midjourney_task_id(raw)
+    if not task_id:
+        raise HTTPException(status_code=502, detail=f"Midjourney 未返回任务 ID：{json.dumps(raw, ensure_ascii=False)[:500]}")
+    return raw, task_id
+
+async def midjourney_result(provider, task_id: str):
+    safe_task_id = str(task_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", safe_task_id):
+        raise HTTPException(status_code=400, detail="Midjourney 任务 ID 不合法。")
+    timeout = httpx.Timeout(connect=20.0, read=180.0, write=60.0, pool=20.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        response = await client.get(
+            f"{APIMART_MIDJOURNEY_API_ROOT}/v1/midjourney/{urllib.parse.quote(safe_task_id, safe='')}",
+            headers=api_headers(provider=provider),
+        )
+    try:
+        raw = response.json()
+    except ValueError:
+        raw = {"message": response.text[:500]}
+    if response.status_code >= 400:
+        raise HTTPException(status_code=response.status_code, detail=midjourney_error_detail(raw, f"查询 Midjourney 任务失败（{response.status_code}）"))
+    status = midjourney_task_status(raw)
+    if status in IMAGE_TASK_FAILED_STATUSES:
+        return {"status": "failed", "task_id": safe_task_id, "error": midjourney_error_detail(raw), "raw": raw}
+    if status not in IMAGE_TASK_SUCCESS_STATUSES:
+        return {"status": "running", "task_id": safe_task_id, "message": "Midjourney 任务仍在生成中", "raw": raw}
+    remote_urls = midjourney_remote_images(raw)
+    if not remote_urls:
+        return {"status": "failed", "task_id": safe_task_id, "error": "Midjourney 任务成功但没有返回图片。", "raw": raw}
+    local_urls, image_items = [], []
+    for remote_url in remote_urls:
+        local_url = await save_ai_image_to_output({"type": "url", "value": remote_url}, prefix="midjourney_")
+        if local_url:
+            local_urls.append(local_url)
+            item = image_output_meta(local_url)
+            item["mj_task_id"] = safe_task_id
+            image_items.append(item)
+    return {
+        "status": "succeeded",
+        "task_id": safe_task_id,
+        "images": local_urls,
+        "image_items": image_items,
+        "provider_id": provider["id"],
+        "provider_name": provider.get("name") or provider["id"],
+        "raw": raw,
+    }
+
+@app.post("/api/midjourney/submit")
+async def submit_midjourney(payload: MidjourneySubmitRequest):
+    provider = apimart_midjourney_provider(payload.provider_id)
+    speed = str(payload.speed or "relax").strip().lower()
+    if speed not in MIDJOURNEY_SPEEDS:
+        raise HTTPException(status_code=400, detail="Midjourney 速度仅支持 relax、fast 或 turbo。")
+    size = str(payload.size or "1:1").strip()
+    if not re.fullmatch(r"\d{1,2}:\d{1,2}", size):
+        raise HTTPException(status_code=400, detail="Midjourney 画幅应为宽:高，例如 16:9。")
+    mode = str(payload.mode or "imagine").strip().lower()
+    if mode not in {"imagine", "blend", "edit"}:
+        raise HTTPException(status_code=400, detail="不支持的 Midjourney 节点模式。")
+    image_urls = await midjourney_reference_urls([ref.dict() for ref in payload.reference_images if ref.url])
+    prompt = str(payload.prompt or "").strip()
+    if mode == "blend":
+        if not 2 <= len(image_urls) <= 4:
+            raise HTTPException(status_code=400, detail="Midjourney 多图融合需要连接 2 到 4 张图片。")
+        body = {"image_urls": image_urls, "size": size, "speed": speed, "metadata": {"source": "infinite-canvas"}}
+        path = "/v1/midjourney/generations/blend"
+    elif mode == "edit":
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Midjourney 图片编辑需要提示词。")
+        if not image_urls:
+            raise HTTPException(status_code=400, detail="Midjourney 图片编辑需要连接至少一张图片。")
+        body = {"prompt": prompt, "image_urls": image_urls, "size": size, "speed": speed, "metadata": {"source": "infinite-canvas"}}
+        path = "/v1/midjourney/generations/edits"
+    else:
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Midjourney 文生图需要提示词。")
+        body = {"prompt": prompt, "size": size, "version": str(payload.version or "6.1").strip()[:24], "speed": speed, "metadata": {"source": "infinite-canvas"}}
+        if image_urls:
+            body["image_urls"] = image_urls
+        path = "/v1/midjourney/generations"
+    raw, task_id = await apimart_midjourney_request(provider, path, body)
+    return {"task_id": task_id, "status": midjourney_task_status(raw) or "queued", "provider_id": provider["id"], "mode": mode, "raw": raw}
+
+@app.post("/api/midjourney/actions")
+async def submit_midjourney_action(payload: MidjourneyActionRequest):
+    provider = apimart_midjourney_provider(payload.provider_id)
+    action = str(payload.action or "").strip().lower()
+    if action not in MIDJOURNEY_ACTION_PATHS:
+        raise HTTPException(status_code=400, detail="不支持的 Midjourney 操作。")
+    task_id = str(payload.task_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", task_id):
+        raise HTTPException(status_code=400, detail="Midjourney 任务 ID 不合法。")
+    speed = str(payload.speed or "relax").strip().lower()
+    if speed not in MIDJOURNEY_SPEEDS:
+        raise HTTPException(status_code=400, detail="Midjourney 速度仅支持 relax、fast 或 turbo。")
+    body = {"task_id": task_id, "speed": speed, "metadata": {"source": "infinite-canvas"}}
+    custom_id = str(payload.custom_id or "").strip()
+    if custom_id:
+        body["custom_id"] = custom_id
+    if action in {"upscale", "variation", "low_variation", "high_variation", "remix_subtle", "remix_strong"} and not custom_id:
+        index = int(payload.index or 0)
+        if index not in {1, 2, 3, 4}:
+            raise HTTPException(status_code=400, detail="Midjourney 图片序号应为 1 到 4。")
+        body["index"] = index
+    elif action in {"zoom", "pan"} and int(payload.index or 0) in {1, 2, 3, 4}:
+        body["index"] = int(payload.index)
+    if action == "zoom" and payload.zoom_ratio is not None:
+        zoom_ratio = float(payload.zoom_ratio)
+        if zoom_ratio <= 1 or zoom_ratio > 4:
+            raise HTTPException(status_code=400, detail="Midjourney 缩放比例应大于 1 且不超过 4。")
+        body["zoom_ratio"] = zoom_ratio
+    if action == "pan" and not custom_id:
+        direction = str(payload.direction or "").strip().lower()
+        if direction not in {"left", "right", "up", "down"}:
+            raise HTTPException(status_code=400, detail="Midjourney 平移方向仅支持 left、right、up 或 down。")
+        body["direction"] = direction
+    if action in {"remix_subtle", "remix_strong"}:
+        prompt = str(payload.prompt or "").strip()
+        if prompt:
+            body["prompt"] = prompt
+    raw, new_task_id = await apimart_midjourney_request(provider, MIDJOURNEY_ACTION_PATHS[action], body)
+    return {"task_id": new_task_id, "status": midjourney_task_status(raw) or "queued", "provider_id": provider["id"], "action": action, "raw": raw}
+
+@app.post("/api/midjourney/modal")
+async def submit_midjourney_modal(payload: MidjourneyModalRequest):
+    provider = apimart_midjourney_provider(payload.provider_id)
+    task_id = str(payload.task_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", task_id):
+        raise HTTPException(status_code=400, detail="Midjourney 任务 ID 不合法。")
+    speed = str(payload.speed or "relax").strip().lower()
+    if speed not in MIDJOURNEY_SPEEDS:
+        raise HTTPException(status_code=400, detail="Midjourney 速度仅支持 relax、fast 或 turbo。")
+    mask_url = await midjourney_modal_mask_url(payload.mask_image)
+    if not mask_url:
+        raise HTTPException(status_code=400, detail="Midjourney 局部重绘需要连接一个遮罩图片节点。")
+    body = {
+        "task_id": task_id,
+        "prompt": str(payload.prompt or "").strip(),
+        "mask_url": mask_url,
+        "speed": speed,
+        "metadata": {"source": "infinite-canvas"},
+    }
+    raw, submitted_task_id = await apimart_midjourney_request(provider, "/v1/midjourney/generations/modal", body)
+    return {"task_id": submitted_task_id, "status": midjourney_task_status(raw) or "submitted", "provider_id": provider["id"], "raw": raw}
+
+@app.get("/api/midjourney/tasks/{task_id}")
+async def get_midjourney_task(task_id: str, provider_id: str):
+    provider = apimart_midjourney_provider(provider_id)
+    return await midjourney_result(provider, task_id)
+
 @app.post("/api/image-task-query")
 async def query_image_task(payload: ImageTaskQueryRequest):
     provider = get_api_provider(payload.provider_id)
     task_id = str(payload.task_id or "").strip()
+    if is_runninghub_provider(provider):
+        api_key = runninghub_api_key(provider)
+        url = runninghub_endpoint_url(provider, "/task/openapi/outputs")
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=240.0, write=30.0, pool=20.0)) as client:
+                response = await client.post(url, headers=runninghub_app_headers(True), json={"apiKey": api_key, "taskId": task_id})
+                response.raise_for_status()
+                raw = response.json()
+                code = raw.get("code") if isinstance(raw, dict) else None
+                if code in (0, "0"):
+                    local_urls = []
+                    local_items = []
+                    for remote in runninghub_extract_outputs(raw.get("data")):
+                        try:
+                            local_url = await runninghub_store_remote_output(client, remote)
+                        except Exception:
+                            local_url = rewrite_runninghub_file_url(remote)
+                        if local_url:
+                            local_urls.append(local_url)
+                            local_items.append(image_output_meta(local_url))
+                    result = {
+                        "status": "succeeded",
+                        "prompt": "",
+                        "images": local_urls,
+                        "image_items": local_items,
+                        "timestamp": time.time(),
+                        "type": "online",
+                        "model": "",
+                        "provider_id": provider["id"],
+                        "provider_name": provider.get("name") or provider["id"],
+                        "task_id": task_id,
+                        "request_id": "",
+                        "params": {"provider_id": provider["id"]},
+                        "raw": raw,
+                    }
+                    save_to_history(result)
+                    if GLOBAL_LOOP:
+                        asyncio.run_coroutine_threadsafe(manager.broadcast_new_image(result), GLOBAL_LOOP)
+                    return result
+                if code in (805, "805"):
+                    return {
+                        "status": "failed",
+                        "task_id": task_id,
+                        "provider_id": provider["id"],
+                        "provider_name": provider.get("name") or provider["id"],
+                        "error": runninghub_fail_reason(raw),
+                        "raw": raw,
+                    }
+                return {
+                    "status": "running",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider.get("name") or provider["id"],
+                    "message": "RunningHub 任务仍在生成中",
+                    "raw": raw,
+                }
+        except httpx.HTTPStatusError as exc:
+            text = exc.response.text or ""
+            raise HTTPException(status_code=exc.response.status_code, detail=f"查询 RunningHub 任务失败：{text[:300]}") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"查询 RunningHub 任务失败：{exc}") from exc
     timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
@@ -10836,17 +14407,24 @@ async def query_image_task(payload: ImageTaskQueryRequest):
         raise HTTPException(status_code=502, detail=f"查询上游生图任务失败：{exc}") from exc
 
     status = image_task_status(raw)
-    image_data = None
+    image_items = []
     try:
-        image_data = extract_image(raw)
+        image_items = extract_images(raw)
     except HTTPException:
-        image_data = None
-    if image_data:
-        local_url = await save_ai_image_to_output(image_data, prefix="online_")
+        image_items = []
+    if image_items:
+        local_urls = []
+        local_items = []
+        for item in image_items:
+            local_url = await save_ai_image_to_output(item, prefix="online_")
+            if local_url:
+                local_urls.append(local_url)
+                local_items.append(image_output_meta(local_url, item))
         result = {
             "status": "succeeded",
             "prompt": "",
-            "images": [local_url],
+            "images": local_urls,
+            "image_items": local_items,
             "timestamp": time.time(),
             "type": "online",
             "model": "",
@@ -11028,7 +14606,7 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
         "key": "n", "type": "int", "label": "数量", "control": "chips",
         "options": [1, 2, 3, 4], "default": 1,
     }
-    refs_field = {"key": "reference_images", "type": "refs", "label": "参考图", "max": 3}
+    refs_field = {"key": "reference_images", "type": "refs", "label": "参考图", "max": ONLINE_IMAGE_REFERENCE_MAX}
 
     if engine == "runninghub":
         # RunningHub 参数按 app/工作流动态，需先选工作流再用 /api/runninghub/workflow-info 拉字段。
@@ -11090,7 +14668,7 @@ def _collect_video_url(value, urls):
             _collect_video_url(item, urls)
         return
     if isinstance(value, dict):
-        for key in ("videos", "outputs", "data", "result", "content"):
+        for key in ("videos", "outputs", "data", "detail", "result", "results", "content"):
             if key in value:
                 _collect_video_url(value.get(key), urls)
         for key in VIDEO_URL_KEYS:
@@ -11103,11 +14681,18 @@ def video_output_urls(raw):
         return urls
     candidates = [raw]
     data = raw.get("data")
+    detail = raw.get("detail")
     content = raw.get("content")
     if isinstance(data, dict):
         candidates.append(data)
     elif isinstance(data, list):
         for item in data:
+            if isinstance(item, dict):
+                candidates.append(item)
+    if isinstance(detail, dict):
+        candidates.append(detail)
+    elif isinstance(detail, list):
+        for item in detail:
             if isinstance(item, dict):
                 candidates.append(item)
     if isinstance(content, dict):
@@ -11118,16 +14703,23 @@ def video_output_urls(raw):
                 candidates.append(item)
     for node in list(candidates):
         result = node.get("result") if isinstance(node, dict) else None
+        results = node.get("results") if isinstance(node, dict) else None
         if isinstance(result, dict):
             candidates.append(result)
         elif isinstance(result, list):
             for item in result:
                 if isinstance(item, dict):
                     candidates.append(item)
+        if isinstance(results, dict):
+            candidates.append(results)
+        elif isinstance(results, list):
+            for item in results:
+                if isinstance(item, dict):
+                    candidates.append(item)
     for node in candidates:
         if not isinstance(node, dict):
             continue
-        for key in ("videos", "outputs", "content"):
+        for key in ("videos", "outputs", "results", "content"):
             value = node.get(key)
             if value:
                 _collect_video_url(value, urls)
@@ -11157,6 +14749,8 @@ def looks_like_html_response(text: str) -> bool:
 def video_submit_url_candidates(provider, base_url):
     if is_agnes_provider(provider):
         return [f"{base_url}/v1/videos"]
+    if is_lingjing_provider(provider):
+        return [f"{base_url}/v1/videos"]
     if is_apimart_provider(provider):
         return [f"{base_url}/videos/generations" if base_url.endswith("/v1") else f"{base_url}/v1/videos/generations"]
     if is_volcengine_provider(provider):
@@ -11169,11 +14763,20 @@ def video_submit_url_candidates(provider, base_url):
     return [f"{base_url}/v1/videos/generations", f"{base_url}/v2/videos/generations"]
 
 def video_task_url_candidates(provider, base_url, task_id, submit_url=""):
+    if is_tudou_provider(provider):
+        quoted_id = urllib.parse.quote(str(task_id), safe="")
+        return [f"{base_url}/v1/videos/{quoted_id}"]
     if is_agnes_provider(provider):
         quoted_id = urllib.parse.quote(str(task_id), safe="")
         return [
             f"{base_url}/agnesapi?{urllib.parse.urlencode({'video_id': task_id})}",
             f"{base_url}/v1/videos/{quoted_id}",
+        ]
+    if is_lingjing_provider(provider):
+        quoted_id = urllib.parse.quote(str(task_id), safe="")
+        return [
+            f"{base_url}/v1/videos/{quoted_id}",
+            f"{base_url}/v1/video/query?{urllib.parse.urlencode({'id': task_id})}",
         ]
     if is_apimart_provider(provider):
         task_path = f"{base_url}/tasks/{task_id}" if base_url.endswith("/v1") else f"{base_url}/v1/tasks/{task_id}"
@@ -11255,7 +14858,11 @@ async def wait_for_video_task(client, provider, task_id, submit_url=""):
                 raise last_error
             raise HTTPException(status_code=502, detail=f"视频任务查询失败：{task_id}")
         last_payload = raw
-        task_data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        task_data = (
+            raw.get("data") if isinstance(raw.get("data"), dict)
+            else raw.get("detail") if isinstance(raw.get("detail"), dict)
+            else raw
+        )
         status = str(task_data.get("status") or task_data.get("task_status") or raw.get("status") or raw.get("task_status") or "").upper()
         if status in VIDEO_TASK_SUCCESS_STATUSES:
             return raw
@@ -11414,6 +15021,17 @@ def yuli_openai_size(aspect_ratio: str) -> str:
         return "9x16"
     return "16x9"
 
+def lingjing_openai_video_model(model: str) -> str:
+    value = str(model or "").strip() or "veo_3_1-fast"
+    lower = value.lower()
+    if lower.startswith("veo3.1"):
+        value = "veo_3_1" + value[len("veo3.1"):]
+    elif lower.startswith("veo3_1"):
+        value = "veo_3_1" + value[len("veo3_1"):]
+    if value.lower().endswith("-4k"):
+        value = value[:-2] + "4K"
+    return value
+
 def yuli_video_seconds(duration) -> str:
     try:
         value = int(duration)
@@ -11459,6 +15077,43 @@ async def yuli_fetch_reference_bytes(client, ref_url):
         return (f"input_reference.{ext}", raw, mime)
     return None
 
+async def generate_lingjing_openai_video(client, payload, provider, base_url, requested_model):
+    """灵境 API OpenAI 视频格式：POST /v1/videos，参考图走 multipart input_reference。"""
+    submit_url = f"{base_url}/v1/videos"
+    data = {
+        "model": lingjing_openai_video_model(selected_model(requested_model, "veo_3_1-fast")),
+        "prompt": str(payload.prompt or ""),
+        "seconds": yuli_video_seconds(payload.duration),
+        "size": yuli_openai_size(payload.aspect_ratio or payload.size),
+        "watermark": "true" if payload.watermark else "false",
+    }
+    files = []
+    for ref in (payload.images or [])[:3]:
+        ref_file = await yuli_fetch_reference_bytes(client, getattr(ref, "url", ""))
+        if ref_file:
+            files.append(("input_reference", ref_file))
+    headers = api_headers(json_body=False, provider=provider)
+    if files:
+        response = await client.post(submit_url, headers=headers, data=data, files=files)
+    else:
+        multipart_fields = [(key, (None, value)) for key, value in data.items()]
+        response = await client.post(submit_url, headers=headers, files=multipart_fields)
+    response.raise_for_status()
+    try:
+        raw = response.json()
+    except Exception as exc:
+        resp_text = (response.text or "")[:500]
+        raise HTTPException(status_code=502, detail=f"灵境 API 视频接口返回非 JSON 响应（状态 {response.status_code}）：{resp_text}") from exc
+    task_id = str(raw.get("id") or extract_task_id(raw) or raw.get("task_id") or "").strip()
+    result = raw
+    if task_id and not video_output_urls(raw):
+        result = await wait_for_video_task(client, provider, task_id, submit_url)
+    urls = video_output_urls(result)
+    if not urls:
+        raise HTTPException(status_code=502, detail=f"灵境 API 视频生成成功但没有返回视频：{result}")
+    local_urls = [await save_remote_video_to_output(url) for url in urls]
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
 async def generate_yuli_openai_video(client, payload, provider, base_url, requested_model):
     """玉玉API veo3.1 走 OpenAI multipart 格式 /v1/videos，支持 seconds 时长控制。"""
     submit_url = f"{base_url}/v1/videos"
@@ -11499,6 +15154,320 @@ async def generate_yuli_openai_video(client, payload, provider, base_url, reques
     local_urls = [await save_remote_video_to_output(url) for url in urls]
     return {"videos": local_urls, "task_id": task_id, "raw": result}
 
+TUDOU_GROK_IMAGE_SIZES = {"1024x1024", "1280x720", "720x1280", "1792x1024", "1024x1792"}
+TUDOU_GROK_IMAGE_ASPECT_SIZES = {
+    "1:1": "1024x1024", "16:9": "1280x720", "9:16": "720x1280",
+    "3:2": "1792x1024", "2:3": "1024x1792",
+}
+
+def tudou_grok_image_size(size, aspect_ratio=""):
+    value = str(size or "").strip().lower().replace("*", "x").replace("×", "x")
+    if value in TUDOU_GROK_IMAGE_SIZES:
+        return value
+    if str(aspect_ratio or "").strip() in TUDOU_GROK_IMAGE_ASPECT_SIZES:
+        return TUDOU_GROK_IMAGE_ASPECT_SIZES[str(aspect_ratio).strip()]
+    match = re.match(r"^(\d+)\s*x\s*(\d+)$", value)
+    if match:
+        width, height = int(match.group(1)), int(match.group(2))
+        if width and height:
+            ratio = width / height
+            choices = {"1024x1024": 1.0, "1280x720": 16 / 9, "720x1280": 9 / 16, "1792x1024": 3 / 2, "1024x1792": 2 / 3}
+            return min(choices, key=lambda candidate: abs(choices[candidate] - ratio))
+    return "1024x1024"
+
+def tudou_api_endpoint(base_url, path):
+    base = str(base_url or "").rstrip("/")
+    return f"{base}{path}" if base.endswith("/v1") else f"{base}/v1{path}"
+
+def tudou_reference_urls(ref):
+    source = ref if isinstance(ref, dict) else {}
+    urls = []
+    for key in ("url", "original_url", "originalLocalUrl", "source_url"):
+        value = str(source.get(key) or "").strip()
+        if value and value not in urls:
+            urls.append(value)
+    return urls
+
+async def generate_tudou_grok_image(prompt, size, model, reference_images, provider, aspect_ratio=""):
+    """Use Tudou's Grok multipart edit route without changing generic OpenAI image behavior."""
+    model = selected_model(model, "grok-imagine-image")
+    base_url = str(provider.get("base_url") or "").rstrip("/")
+    if not base_url:
+        raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider['id']} 未配置 Base URL")
+    refs = [item for item in (reference_images or []) if isinstance(item, dict) and item.get("url")]
+    is_edit = "edit" in model.lower() or bool(refs)
+    timeout = httpx.Timeout(connect=20.0, read=600.0, write=120.0, pool=20.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        if is_edit:
+            edit_model = model if "edit" in model.lower() else "grok-imagine-image-edit"
+            parts = [(key, (None, str(value))) for key, value in {
+                "model": edit_model,
+                "prompt": str(prompt or ""),
+                "n": "1",
+                "size": "1024x1024",
+                "response_format": "url",
+            }.items()]
+            attached = 0
+            for ref in refs[:7]:
+                for value in tudou_reference_urls(ref):
+                    if value.lower().startswith("asset://"):
+                        continue
+                    ref_file = await yuli_fetch_reference_bytes(client, value)
+                    if ref_file:
+                        parts.append(("image[]", ref_file))
+                        attached += 1
+                        break
+            if attached <= 0:
+                raise HTTPException(status_code=400, detail="土豆 Grok 图像编辑没有成功读取参考图。请使用本地图片、公网图片 URL 或 data:image;base64。")
+            response = await client.post(
+                tudou_api_endpoint(base_url, "/images/edits"),
+                headers=api_headers(json_body=False, provider=provider, model=edit_model),
+                files=parts,
+            )
+        else:
+            response = await client.post(
+                tudou_api_endpoint(base_url, "/images/generations"),
+                headers=api_headers(json_body=True, provider=provider, model=model),
+                json={"model": model, "prompt": str(prompt or ""), "n": 1, "size": tudou_grok_image_size(size, aspect_ratio), "response_format": "url"},
+            )
+        response.raise_for_status()
+        try:
+            raw = response.json()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"土豆 Grok 图像接口返回非 JSON 响应：{(response.text or '')[:500]}") from exc
+    images = extract_images(raw)
+    if not images:
+        raise HTTPException(status_code=502, detail=f"土豆 Grok 图像接口没有返回图片：{str(raw)[:400]}")
+    return images[0], raw
+
+TUDOU_VIDEO_SUCCESS_STATUSES = {"COMPLETED", "COMPLETE", "DONE", "FINISHED", "SUCCESS", "SUCCEED", "SUCCEEDED", "SUCCESSFUL", "OK", "READY"}
+TUDOU_VIDEO_FAILED_STATUSES = {"FAILED", "FAIL", "FAILURE", "ERROR", "ERRORED", "CANCELED", "CANCELLED", "TIMEOUT", "REJECTED", "EXPIRED"}
+
+def tudou_video_family(model):
+    value = str(model or "").strip().lower()
+    if value.startswith("sora2"):
+        return "sora2"
+    if value.startswith("veo3.1"):
+        return "veo31"
+    if value.startswith("kling-v3"):
+        return "kling"
+    if value.startswith("pixverse-v6"):
+        return "pixverse"
+    if "seedance-2.0" in value:
+        return "seedance"
+    return ""
+
+def is_tudou_video_model(model):
+    return bool(tudou_video_family(model)) or is_tudou_grok_video_model(model)
+
+def tudou_snap_choice(value, choices, default):
+    try:
+        parsed = int(round(float(value)))
+    except Exception:
+        return default
+    return parsed if parsed in choices else min(choices, key=lambda choice: abs(choice - parsed))
+
+def tudou_video_aspect(value, allowed=("16:9", "9:16"), default="16:9"):
+    value = str(value or "").strip()
+    return value if value in allowed else default
+
+def tudou_task_data(raw):
+    return raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw if isinstance(raw, dict) else {}
+
+def tudou_extract_task_id(raw):
+    data = tudou_task_data(raw)
+    return str(data.get("id") or data.get("task_id") or (raw or {}).get("id") or (raw or {}).get("task_id") or "").strip()
+
+def tudou_video_result_urls(raw):
+    result = tudou_task_data(raw).get("result")
+    result = result if isinstance(result, dict) else {}
+    urls = []
+    def add(value):
+        if isinstance(value, list):
+            for item in value:
+                add(item)
+        elif isinstance(value, dict):
+            add(value.get("url") or value.get("video_url"))
+        elif isinstance(value, str) and value.strip() and value.strip() not in urls:
+            urls.append(value.strip())
+    add(result.get("video_url"))
+    for key in ("videos", "images", "outputs", "result"):
+        add(result.get(key))
+    return urls
+
+async def tudou_public_image_urls(images, limit):
+    urls = []
+    for ref in list(images or [])[:limit]:
+        value = str(getattr(ref, "url", "") or "").strip()
+        if value:
+            urls.append(await openai_video_proxy_public_reference_url({"url": value}))
+    return urls
+
+async def tudou_public_media_urls(items, limit):
+    urls = []
+    for item in list(items or [])[:limit]:
+        value = str(item or "").strip()
+        if value:
+            urls.append(await openai_video_proxy_public_reference_url(value))
+    return urls
+
+async def tudou_wait_video_task(client, provider, base_url, task_id):
+    deadline = time.monotonic() + VIDEO_POLL_TIMEOUT
+    await asyncio.sleep(min(12.0, VIDEO_POLL_TIMEOUT))
+    delay = 5.0
+    last_payload = {}
+    task_url = f"{base_url}/v1/tasks/{urllib.parse.quote(str(task_id), safe='')}"
+    while time.monotonic() < deadline:
+        response = await client.get(task_url, headers=api_headers(provider=provider))
+        response.raise_for_status()
+        last_payload = response.json()
+        data = tudou_task_data(last_payload)
+        status = str(data.get("status") or data.get("task_status") or "").upper()
+        if status in TUDOU_VIDEO_SUCCESS_STATUSES or tudou_video_result_urls(last_payload):
+            return last_payload
+        if status in TUDOU_VIDEO_FAILED_STATUSES:
+            error = data.get("error") if isinstance(data.get("error"), dict) else {}
+            reason = error.get("message") or data.get("message") or data.get("fail_reason") or str(last_payload)[:300]
+            raise HTTPException(status_code=502, detail=f"土豆视频生成失败：{reason}")
+        await asyncio.sleep(delay)
+        delay = min(delay * 1.4, 10.0)
+    raise HTTPException(status_code=504, detail=f"土豆视频任务超时：{task_id}")
+
+async def generate_tudou_video(client, payload, provider, base_url, requested_model):
+    family = tudou_video_family(requested_model)
+    model = selected_model(requested_model, requested_model)
+    aspect = tudou_video_aspect(payload.aspect_ratio or payload.size)
+    body = {"model": model, "prompt": str(payload.prompt or "")}
+    if family == "sora2":
+        body.update(duration=tudou_snap_choice(payload.duration, (4, 8, 12), 8), aspect_ratio=aspect, generate_audio=bool(payload.generate_audio))
+        images = await tudou_public_image_urls(payload.images, 1)
+        if images: body["images"] = images
+    elif family == "veo31":
+        body.update(resolution="1080p" if model.lower().endswith("1080p") else "720p", duration=tudou_snap_choice(payload.duration, (4, 6, 8), 8), aspect_ratio=aspect, generate_audio=bool(payload.generate_audio))
+        images = await tudou_public_image_urls(payload.images, 3)
+        if images:
+            body["reference_mode"] = "image" if len(images) > 2 else "frame"
+            body["images"] = images
+    elif family == "kling":
+        images = await tudou_public_image_urls(payload.images, 2)
+        if not images:
+            raise HTTPException(status_code=400, detail="土豆 Kling v3 系列只支持图生视频，请至少提供 1 张参考图。")
+        durations = (5, 10, 15) if model.lower() == "kling-v3" else (5, 15)
+        body.update(duration=tudou_snap_choice(payload.duration, durations, 10 if model.lower() == "kling-v3" else 15), aspect_ratio=aspect, generate_audio=bool(payload.generate_audio), images=images)
+    elif family == "pixverse":
+        lower = model.lower()
+        body.update(resolution="1080p" if "1080p" in lower else "720p", audio=lower.endswith("-audio"), size=tudou_video_aspect(payload.aspect_ratio or payload.size, allowed=("16:9", "4:3", "1:1", "3:4", "9:16", "2:3", "3:2", "21:9")))
+        first = next((ref for ref in payload.images if str(ref.role or "").lower() == "first_frame"), None)
+        last = next((ref for ref in payload.images if str(ref.role or "").lower() == "last_frame"), None)
+        if first and last:
+            body.update(first_frame_image=await openai_video_proxy_public_reference_url({"url": first.url}), last_frame_image=await openai_video_proxy_public_reference_url({"url": last.url}), duration=tudou_snap_choice(payload.duration, (5, 8), 5))
+        else:
+            images = await tudou_public_image_urls(payload.images, 7)
+            if images: body["img_references"] = images
+            body["duration"] = max(1, min(15, tudou_snap_choice(payload.duration, tuple(range(1, 16)), 5)))
+    elif family == "seedance":
+        body.update(model="seedance-2.0-fast" if "fast" in model.lower() else "seedance-2.0", duration=tudou_snap_choice(payload.duration, tuple(range(4, 16)), 4), aspect_ratio=aspect, resolution="1080p" if str(payload.resolution or "").lower().startswith("1080") else "720p", generate_audio=bool(payload.generate_audio))
+        images, videos = await tudou_public_image_urls(payload.images, 9), await tudou_public_media_urls(payload.videos, 3)
+        if images: body["images"] = images
+        if videos: body["videos"] = videos
+        if images or videos:
+            audios = await tudou_public_media_urls(payload.audios, 3)
+            if audios: body["audios"] = audios
+    else:
+        raise HTTPException(status_code=400, detail=f"未知的土豆视频模型：{model}")
+    response = await client.post(f"{base_url}/v1/videos/generations", headers=api_headers(provider=provider, model=model), json=body)
+    response.raise_for_status()
+    try:
+        raw = response.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"土豆视频接口返回非 JSON 响应：{(response.text or '')[:500]}") from exc
+    task_id = tudou_extract_task_id(raw)
+    if not task_id:
+        raise HTTPException(status_code=502, detail=f"土豆视频提交未返回任务 ID：{str(raw)[:400]}")
+    result = raw if tudou_video_result_urls(raw) else await tudou_wait_video_task(client, provider, base_url, task_id)
+    urls = tudou_video_result_urls(result)
+    if not urls:
+        raise HTTPException(status_code=502, detail=f"土豆视频任务完成但未返回视频地址：{str(result)[:400]}")
+    return {"videos": [await save_remote_video_to_output(url, prefix="tudou_video_") for url in urls], "task_id": task_id, "raw": result}
+
+def tudou_grok_video_seconds(duration):
+    allowed = (6, 10, 12, 16, 20)
+    try:
+        value = int(duration)
+    except Exception:
+        value = 6
+    return str(value if value in allowed else next((item for item in allowed if item >= value), allowed[-1]))
+
+def tudou_grok_video_size(aspect_ratio="", resolution=""):
+    ratio = str(aspect_ratio or "").strip()
+    high = str(resolution or "").strip().lower() in {"1080p", "4k", "high", "hd"}
+    if ratio == "9:16": return "1024x1792" if high else "720x1280"
+    if ratio == "1:1": return "1024x1024"
+    return "1792x1024" if high else "1280x720"
+
+async def tudou_grok_video_part(client, ref):
+    for value in (str(getattr(ref, key, "") or "").strip() for key in ("url", "original_url", "originalLocalUrl", "source_url")):
+        if not value or value.lower().startswith("asset://"):
+            continue
+        ref_file = await yuli_fetch_reference_bytes(client, value)
+        if ref_file:
+            return ("input_reference[]", ref_file)
+    return None
+
+async def save_video_bytes_to_output(data, prefix="video_", ext=".mp4"):
+    if not data:
+        raise HTTPException(status_code=502, detail="上游视频下载为空")
+    extension = ext if ext in {".mp4", ".webm", ".mov", ".m4v", ".avi", ".mkv", ".flv"} else ".mp4"
+    filename = f"{prefix}{uuid.uuid4().hex[:10]}{extension}"
+    path = output_path_for(filename, "output")
+    with open(path, "wb") as file:
+        file.write(data)
+    if os.path.getsize(path) <= 0:
+        raise HTTPException(status_code=502, detail="上游视频下载为空")
+    return output_url_for(filename, "output")
+
+async def download_tudou_grok_video_content(client, provider, base_url, task_id):
+    response = await client.get(
+        f"{base_url}/v1/videos/{urllib.parse.quote(str(task_id), safe='')}/content",
+        headers=api_headers(provider=provider),
+    )
+    response.raise_for_status()
+    content_type = (response.headers.get("content-type") or "").lower()
+    extension = ".webm" if "webm" in content_type else ".mov" if "quicktime" in content_type or "mov" in content_type else ".mp4"
+    return await save_video_bytes_to_output(response.content, prefix="tudou_grok_video_", ext=extension)
+
+async def generate_tudou_grok_video(client, payload, provider, base_url, requested_model):
+    model = selected_model(requested_model, "grok-imagine-video")
+    parts = [(key, (None, str(value))) for key, value in {
+        "model": model, "prompt": str(payload.prompt or ""), "seconds": tudou_grok_video_seconds(payload.duration),
+        "size": tudou_grok_video_size(payload.aspect_ratio or payload.size, payload.resolution),
+        "resolution_name": "480p" if str(payload.resolution or "").lower() == "480p" else "720p", "preset": "custom",
+    }.items()]
+    attached = 0
+    for ref in (payload.images or [])[:7]:
+        part = await tudou_grok_video_part(client, ref)
+        if part:
+            parts.append(part)
+            attached += 1
+    if payload.images and not attached:
+        raise HTTPException(status_code=400, detail="土豆 Grok 图生视频没有成功读取参考图。请使用本地图片、公网图片 URL 或 data:image;base64。")
+    response = await client.post(f"{base_url}/v1/videos", headers=api_headers(json_body=False, provider=provider, model=model), files=parts)
+    response.raise_for_status()
+    try:
+        raw = response.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"土豆 Grok 视频接口返回非 JSON 响应：{(response.text or '')[:500]}") from exc
+    task_id = str(raw.get("id") or extract_task_id(raw) or raw.get("task_id") or "").strip()
+    result = raw if video_output_urls(raw) else await wait_for_video_task(client, provider, task_id, f"{base_url}/v1/videos") if task_id else raw
+    urls = video_output_urls(result)
+    if urls:
+        videos = [await save_remote_video_to_output(url, prefix="tudou_grok_video_") for url in urls]
+    elif task_id:
+        videos = [await download_tudou_grok_video_content(client, provider, base_url, task_id)]
+    else:
+        raise HTTPException(status_code=502, detail=f"土豆 Grok 视频没有返回视频地址：{str(result)[:400]}")
+    return {"videos": videos, "task_id": task_id, "raw": result}
+
 def volcengine_video_prompt_text(prompt, aspect_ratio="", duration=None):
     text = str(prompt or "").strip()
     suffixes = []
@@ -11518,6 +15487,9 @@ async def canvas_video(payload: CanvasVideoRequest):
     if is_runninghub_provider(provider):
         try:
             return await generate_runninghub_video(payload, provider)
+        except HTTPException as exc:
+            print(f"RunningHub 视频生成失败 model={payload.model}: {exc.detail}")
+            raise
         except httpx.HTTPStatusError as exc:
             text = exc.response.text
             raise HTTPException(status_code=exc.response.status_code, detail=f"RunningHub 视频接口错误：{text}") from exc
@@ -11527,17 +15499,31 @@ async def canvas_video(payload: CanvasVideoRequest):
     base_url = video_api_root(provider)
     if not base_url:
         raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider['id']} 未配置 Base URL")
-    api_key = os.getenv(provider_key_env(provider["id"]), "")
+    api_key = provider_env_key_value(provider["id"])
     if not api_key:
         raise HTTPException(status_code=400, detail=f"未配置 {provider.get('name') or provider['id']} 的 API Key，请在 API 设置中填写。")
     is_apimart = is_apimart_provider(provider)
     is_volcengine = is_volcengine_provider(provider)
     is_yuli = is_yuli_provider(provider)
+    is_lingjing = is_lingjing_provider(provider)
     is_agnes = is_agnes_provider(provider, payload.model)
     volc_is_proxy = bool(is_volcengine and urllib.parse.urlparse(base_url).path.rstrip("/"))
     submit_urls = video_submit_url_candidates(provider, base_url)
     submit_url = submit_urls[0]
     requested_model = selected_model(payload.model, "agnes-video-v2.0" if is_agnes else "veo3-fast")
+    if is_tudou_provider(provider) and is_tudou_video_model(requested_model):
+        try:
+            async with httpx.AsyncClient(timeout=VIDEO_POLL_TIMEOUT) as tudou_client:
+                if is_tudou_grok_video_model(requested_model):
+                    return await generate_tudou_grok_video(tudou_client, payload, provider, base_url, requested_model)
+                return await generate_tudou_video(tudou_client, payload, provider, base_url, requested_model)
+        except httpx.HTTPStatusError as exc:
+            text = exc.response.text
+            friendly = friendly_video_error_detail(text, requested_model, provider)
+            raise HTTPException(status_code=exc.response.status_code, detail=friendly or f"土豆视频接口错误：{text}") from exc
+        except httpx.HTTPError as exc:
+            log_net_error(f"视频(土豆) 网络/TLS错误 model={requested_model}", exc)
+            raise HTTPException(status_code=502, detail=f"请求土豆视频接口失败：{exc}") from exc
     is_veo31 = is_apimart and is_apimart_veo31_model(requested_model)
     if is_agnes:
         try:
@@ -11549,6 +15535,16 @@ async def canvas_video(payload: CanvasVideoRequest):
         except httpx.HTTPError as exc:
             log_net_error(f"视频(Agnes) 网络/TLS错误 model={requested_model}", exc)
             raise HTTPException(status_code=502, detail=f"请求 Agnes 视频接口失败：{exc}") from exc
+    if is_lingjing:
+        try:
+            async with httpx.AsyncClient(timeout=VIDEO_POLL_TIMEOUT) as lingjing_client:
+                return await generate_lingjing_openai_video(lingjing_client, payload, provider, base_url, requested_model)
+        except httpx.HTTPStatusError as exc:
+            text = exc.response.text
+            raise HTTPException(status_code=exc.response.status_code, detail=f"灵境 API 视频接口错误：{text}") from exc
+        except httpx.HTTPError as exc:
+            log_net_error(f"视频(灵境) 网络/TLS错误 model={requested_model}", exc)
+            raise HTTPException(status_code=502, detail=f"请求灵境 API 视频接口失败：{exc}") from exc
     # 玉玉API veo3.1 走 OpenAI multipart 格式（支持 seconds 时长）；其余模型（doubao 等）
     # 沿用下方原生 /v1/video/create JSON 流程。
     if is_yuli and yuli_is_veo_openai_model(requested_model):
@@ -11573,6 +15569,9 @@ async def canvas_video(payload: CanvasVideoRequest):
                 for ref_url in payload.videos[:3]:
                     ref_url = str(ref_url or "").strip()
                     if not ref_url:
+                        continue
+                    if looks_like_image_media_url(ref_url):
+                        invalid_videos.append((ref_url, "该地址是图片，不能作为参考视频。请将图片放入图片输入。"))
                         continue
                     normalized_video_url = await upload_video_for_apimart(client, provider, ref_url)
                     if valid_apimart_video_image_input(normalized_video_url):
@@ -11963,6 +15962,17 @@ async def canvas_video(payload: CanvasVideoRequest):
 
 @app.post("/api/canvas-llm")
 async def canvas_llm(payload: CanvasLLMRequest):
+    _provider = get_api_provider(payload.provider)
+    if is_codex_provider(_provider):
+        model = selected_model(payload.model, (_provider.get("chat_models") or CODEX_DEFAULT_CHAT_MODELS)[0])
+        payload.model = model
+        text, raw = await codex_chat_text(payload, payload.messages)
+        return {"text": text, "model": model, "raw_usage": None, "raw": raw}
+    if is_gemini_cli_provider(_provider):
+        model = selected_model(payload.model, (_provider.get("chat_models") or GEMINI_CLI_DEFAULT_CHAT_MODELS)[0])
+        payload.model = model
+        text, raw = await gemini_cli_chat_text(payload, payload.messages)
+        return {"text": text, "model": model, "raw_usage": None, "raw": raw}
     chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
     # 判断协议：APIMart 异步 vs 标准 OpenAI
     _llm_provider = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
@@ -12072,13 +16082,64 @@ async def delete_conversation(conversation_id: str, request: Request, x_user_id:
 async def canvases():
     return {"canvases": list_canvases()}
 
+@app.get("/api/projects")
+async def get_projects():
+    return {"projects": list_projects()}
+
+@app.post("/api/projects")
+async def create_project(payload: ProjectCreateRequest):
+    return {"project": project_record(new_project(payload.name))}
+
+@app.post("/api/projects/{project_id}")
+async def update_project(project_id: str, payload: ProjectUpdateRequest):
+    projects = ensure_default_project()
+    target = next((p for p in projects if p.get("id") == project_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if payload.name is not None:
+        target["name"] = (str(payload.name).strip() or target.get("name") or "未命名项目")[:60]
+    if payload.order is not None:
+        target["order"] = int(payload.order)
+    target["updated_at"] = now_ms()
+    save_projects(projects)
+    return {"project": project_record(target)}
+
+@app.delete("/api/projects/{project_id}")
+async def delete_project(project_id: str):
+    """删除项目：默认项目不可删除；其余项目删除后，其下画布回归默认项目（不删画布）。"""
+    if project_id == DEFAULT_PROJECT_ID:
+        raise HTTPException(status_code=400, detail="默认项目不可删除")
+    projects = ensure_default_project()
+    if not any(p.get("id") == project_id for p in projects):
+        raise HTTPException(status_code=404, detail="项目不存在")
+    projects = [p for p in projects if p.get("id") != project_id]
+    save_projects(projects)
+    # 把该项目下的画布迁回默认项目
+    moved = 0
+    with CANVAS_LOCK:
+        for filename in os.listdir(CANVAS_DIR):
+            if not filename.endswith(".json"):
+                continue
+            path = os.path.join(CANVAS_DIR, filename)
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+            except Exception:
+                continue
+            if str(data.get("project") or "") == project_id:
+                data["project"] = DEFAULT_PROJECT_ID
+                with open(path, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                moved += 1
+    return {"ok": True, "moved": moved}
+
 @app.get("/api/canvases/trash")
 async def trashed_canvases():
     return {"canvases": list_deleted_canvases(), "retention_days": 30}
 
 @app.post("/api/canvases")
 async def create_canvas(payload: CanvasCreateRequest):
-    return {"canvas": new_canvas(payload.title, payload.icon, payload.kind)}
+    return {"canvas": new_canvas(payload.title, payload.icon, payload.kind, payload.project, payload.board_x, payload.board_y)}
 
 @app.get("/api/canvases/{canvas_id}/meta")
 async def get_canvas_meta(canvas_id: str):
@@ -12106,6 +16167,12 @@ async def update_canvas_meta(canvas_id: str, payload: CanvasMetaUpdate):
         canvas["color"] = normalize_canvas_color(payload.color)
     if payload.pinned is not None:
         canvas["pinned"] = bool(payload.pinned)
+    if payload.project is not None:
+        canvas["project"] = str(payload.project).strip() or DEFAULT_PROJECT_ID
+    if payload.board_x is not None:
+        canvas["board_x"] = float(payload.board_x)
+    if payload.board_y is not None:
+        canvas["board_y"] = float(payload.board_y)
     with CANVAS_LOCK:
         with open(canvas_path(canvas["id"]), 'w', encoding='utf-8') as f:
             json.dump(canvas, f, ensure_ascii=False, indent=2)
@@ -12885,8 +16952,28 @@ async def import_shared_folder_files(payload: SharedFolderImport):
     return {"library": lib, "items": added}
 
 async def caption_image_with_provider(abs_path, prompt, provider_id, model, ms_model=""):
-    chat_base, chat_hdrs, resolved_model = resolve_chat_provider(provider_id, model, ms_model)
     llm_provider = get_api_provider(provider_id) if provider_id not in ("modelscope",) else {}
+    if is_codex_provider(llm_provider):
+        resolved_model = selected_model(model, (llm_provider.get("chat_models") or CODEX_DEFAULT_CHAT_MODELS)[0])
+        payload = CanvasLLMRequest(
+            message=(prompt or "描述图片").strip() or "描述图片",
+            provider=provider_id or "codex",
+            model=resolved_model,
+            images=[abs_path],
+        )
+        text, _raw = await codex_chat_text(payload, [])
+        return text, resolved_model
+    if is_gemini_cli_provider(llm_provider):
+        resolved_model = selected_model(model, (llm_provider.get("chat_models") or GEMINI_CLI_DEFAULT_CHAT_MODELS)[0])
+        payload = CanvasLLMRequest(
+            message=(prompt or "描述图片").strip() or "描述图片",
+            provider=provider_id or "gemini-cli",
+            model=resolved_model,
+            images=[abs_path],
+        )
+        text, _raw = await gemini_cli_chat_text(payload, [])
+        return text, resolved_model
+    chat_base, chat_hdrs, resolved_model = resolve_chat_provider(provider_id, model, ms_model)
     is_apimart = is_apimart_provider(llm_provider)
     prompt_text = (prompt or "描述图片").strip() or "描述图片"
     data_url = image_path_to_data_url(abs_path, max_size=1024)
@@ -13279,7 +17366,16 @@ async def chat(payload: ChatRequest, request: Request, x_user_id: str = Header(d
         model = selected_model(payload.image_model or payload.model, default_model)
         image_size = chat_prompt_size_override(payload.message, payload.size) or payload.size
         try:
-            image_data, raw = await generate_ai_image(payload.message, image_size, payload.quality, model, image_refs, provider["id"])
+            image_data, raw = await generate_ai_image(
+                payload.message,
+                image_size,
+                payload.quality,
+                model,
+                image_refs,
+                provider["id"],
+                payload.aspect_ratio,
+                payload.resolution,
+            )
             local_url = await save_ai_image_to_output(image_data, prefix="chat_")
         except httpx.HTTPStatusError as exc:
             text = exc.response.text or ""
@@ -13300,6 +17396,41 @@ async def chat(payload: ChatRequest, request: Request, x_user_id: str = Header(d
             "raw_usage": raw.get("usage") if isinstance(raw, dict) else None,
         }
     else:
+        _codex_provider = get_api_provider(payload.provider)
+        if is_codex_provider(_codex_provider):
+            model = selected_model(payload.model, (_codex_provider.get("chat_models") or CODEX_DEFAULT_CHAT_MODELS)[0])
+            payload.model = model
+            text, raw = await codex_chat_text(payload, conversation["messages"][-MAX_HISTORY_MESSAGES:])
+            assistant_message = {
+                "id": uuid.uuid4().hex,
+                "role": "assistant",
+                "content": text,
+                "created_at": now_ms(),
+                "model": model,
+                "raw_usage": None,
+                "raw": raw,
+            }
+            conversation["messages"].append(assistant_message)
+            conversation["updated_at"] = now_ms()
+            save_conversation(user_id, conversation)
+            return {"conversation": conversation, "message": assistant_message}
+        if is_gemini_cli_provider(_codex_provider):
+            model = selected_model(payload.model, (_codex_provider.get("chat_models") or GEMINI_CLI_DEFAULT_CHAT_MODELS)[0])
+            payload.model = model
+            text, raw = await gemini_cli_chat_text(payload, conversation["messages"][-MAX_HISTORY_MESSAGES:])
+            assistant_message = {
+                "id": uuid.uuid4().hex,
+                "role": "assistant",
+                "content": text,
+                "created_at": now_ms(),
+                "model": model,
+                "raw_usage": None,
+                "raw": raw,
+            }
+            conversation["messages"].append(assistant_message)
+            conversation["updated_at"] = now_ms()
+            save_conversation(user_id, conversation)
+            return {"conversation": conversation, "message": assistant_message}
         chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
         _conv_provider = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
         _conv_is_apimart = is_apimart_provider(_conv_provider)
@@ -13383,14 +17514,23 @@ async def chat_agent(payload: ChatRequest, request: Request, x_user_id: str = He
         model = selected_model(payload.image_model or default_model, default_model)
         prompt = decision.get("prompt") or payload.message
         prompt_size = chat_prompt_size_override(payload.message, payload.size) or chat_prompt_size_override(prompt, payload.size)
-        image_size = prompt_size or inherited_size or payload.size
+        image_size = snap_size_to_multiple(prompt_size or inherited_size or payload.size, 16)
         requested_count = 1 if action == "edit_image" else chat_requested_image_count(payload.message)
         prompts = chat_split_parallel_prompts(prompt, requested_count)
         local_urls = []
         raw_items = []
         try:
             for item_prompt in prompts:
-                image_data, raw = await generate_ai_image(item_prompt, image_size, payload.quality, model, tool_refs, image_provider["id"])
+                image_data, raw = await generate_ai_image(
+                    item_prompt,
+                    image_size,
+                    payload.quality,
+                    model,
+                    tool_refs,
+                    image_provider["id"],
+                    payload.aspect_ratio,
+                    payload.resolution,
+                )
                 local_urls.append(await save_ai_image_to_output(image_data, prefix="chat_"))
                 raw_items.append(raw)
         except httpx.HTTPStatusError as exc:
@@ -13454,6 +17594,63 @@ async def chat_stream(payload: ChatRequest, request: Request, x_user_id: str = H
     conversation["messages"].append(user_message)
     conversation["updated_at"] = now_ms()
     save_conversation(user_id, conversation)
+
+    _codex_provider = get_api_provider(payload.provider)
+    if is_codex_provider(_codex_provider):
+        model = selected_model(payload.model, (_codex_provider.get("chat_models") or CODEX_DEFAULT_CHAT_MODELS)[0])
+        payload.model = model
+
+        async def codex_stream():
+            yield sse_event({"type": "meta", "conversation": conversation})
+            try:
+                text, raw = await codex_chat_text(payload, conversation["messages"][-MAX_HISTORY_MESSAGES:])
+            except HTTPException as exc:
+                yield sse_event({"type": "error", "detail": exc.detail})
+                return
+            assistant_message = {
+                "id": uuid.uuid4().hex,
+                "role": "assistant",
+                "content": text,
+                "created_at": now_ms(),
+                "model": model,
+                "raw_usage": None,
+                "raw": raw,
+            }
+            conversation["messages"].append(assistant_message)
+            conversation["updated_at"] = now_ms()
+            save_conversation(user_id, conversation)
+            yield sse_event({"type": "delta", "delta": text})
+            yield sse_event({"type": "done", "conversation": conversation, "message": assistant_message})
+
+        return StreamingResponse(codex_stream(), media_type="text/event-stream")
+
+    if is_gemini_cli_provider(_codex_provider):
+        model = selected_model(payload.model, (_codex_provider.get("chat_models") or GEMINI_CLI_DEFAULT_CHAT_MODELS)[0])
+        payload.model = model
+
+        async def gemini_cli_stream():
+            yield sse_event({"type": "meta", "conversation": conversation})
+            try:
+                text, raw = await gemini_cli_chat_text(payload, conversation["messages"][-MAX_HISTORY_MESSAGES:])
+            except HTTPException as exc:
+                yield sse_event({"type": "error", "detail": exc.detail})
+                return
+            assistant_message = {
+                "id": uuid.uuid4().hex,
+                "role": "assistant",
+                "content": text,
+                "created_at": now_ms(),
+                "model": model,
+                "raw_usage": None,
+                "raw": raw,
+            }
+            conversation["messages"].append(assistant_message)
+            conversation["updated_at"] = now_ms()
+            save_conversation(user_id, conversation)
+            yield sse_event({"type": "delta", "delta": text})
+            yield sse_event({"type": "done", "conversation": conversation, "message": assistant_message})
+
+        return StreamingResponse(gemini_cli_stream(), media_type="text/event-stream")
 
     chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
     _stream_provider = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
@@ -14038,7 +18235,16 @@ def generate(req: GenerateRequest):
                 if "inputs" not in workflow[node_id]:
                     workflow[node_id]["inputs"] = {}
                 for input_name, value in node_inputs.items():
+                    if value is None:
+                        workflow[node_id]["inputs"].pop(input_name, None)
+                        continue
                     workflow[node_id]["inputs"][input_name] = value
+            elif isinstance(node_inputs, dict) and node_inputs.get("class_type") and isinstance(node_inputs.get("inputs"), dict):
+                workflow[str(node_id)] = {
+                    "class_type": str(node_inputs.get("class_type")),
+                    "inputs": node_inputs.get("inputs") or {},
+                    "_meta": node_inputs.get("_meta") if isinstance(node_inputs.get("_meta"), dict) else {"title": str(node_inputs.get("class_type"))},
+                }
 
         p = {"prompt": workflow, "client_id": CLIENT_ID}
         data = json.dumps(p).encode('utf-8')
@@ -14047,7 +18253,7 @@ def generate(req: GenerateRequest):
             prompt_id = json.loads(urllib.request.urlopen(post_req, timeout=10).read())['prompt_id']
         except urllib.error.HTTPError as e:
             error_body = e.read().decode('utf-8')
-            raise Exception(f"HTTP Error {e.code}: {error_body}")
+            raise Exception(comfy_prompt_error_message(e.code, error_body))
 
         history_data = None
         for i in range(COMFYUI_HISTORY_TIMEOUT):
@@ -14177,14 +18383,7 @@ def generate(req: GenerateRequest):
 
 # --- ComfyUI 工作流管理 ---
 
-BUILTIN_WORKFLOWS = {
-    "Z-Image.json", "Z-Image-Enhance.json", "2511.json", "klein-enhance.json", "Flux2-Klein.json", "upscale.json",
-    # Additional ComfyUI workflow templates
-    "WAN-T2V.json", "WAN-I2V.json", "Magic-WAN-T2V.json", "LightX2V-I2V.json",
-    "Flux1-Pro.json", "Flux2-Pro.json",
-    "LTX-23-AV.json", "LTX-23-AV-Lite.json", "LTX-23-Digital-Human.json",
-    "Qwen3-TTS.json", "SeedVR2.json",
-}
+BUILTIN_WORKFLOWS = {"Z-Image.json", "Z-Image-Enhance.json", "2511.json", "klein-enhance.json", "Flux2-Klein.json", "upscale.json"}
 CUSTOM_WORKFLOW_FOLDER = "custom"
 LEGACY_CUSTOM_WORKFLOW_FOLDER = "自定义"
 WORKFLOW_NAME_RE = re.compile(rf"^(?:(?:{CUSTOM_WORKFLOW_FOLDER}|{LEGACY_CUSTOM_WORKFLOW_FOLDER})/)?[a-zA-Z0-9_一-龥\.\-]+\.json$")
@@ -14249,6 +18448,26 @@ def save_runninghub_workflow_store(store):
     with open(RUNNINGHUB_WORKFLOW_STORE_FILE, "w", encoding="utf-8") as f:
         json.dump(store, f, ensure_ascii=False, indent=2)
 
+def prune_runninghub_workflow_store_for_provider(provider):
+    if not isinstance(provider, dict) or provider.get("id") != "runninghub":
+        return
+    store = load_runninghub_workflow_store()
+    if not store:
+        return
+    keep_ids = {
+        runninghub_workflow_store_key(entry.get("workflowId") or entry.get("id"))
+        for entry in provider.get("rh_workflows") or []
+        if isinstance(entry, dict) and entry.get("hidden") is not True
+    }
+    keep_ids.discard("")
+    removed = False
+    for workflow_id in list(store.keys()):
+        if runninghub_workflow_store_key(workflow_id) not in keep_ids:
+            store.pop(workflow_id, None)
+            removed = True
+    if removed:
+        save_runninghub_workflow_store(store)
+
 def runninghub_workflow_config_has_payload(cfg):
     if not isinstance(cfg, dict):
         return False
@@ -14304,6 +18523,26 @@ def runninghub_workflow_entry_from_config(cfg, fallback=None):
         "updatedAt": (cfg or {}).get("updatedAt") or fallback.get("updatedAt") or 0,
     }, "workflow")
 
+def runninghub_saved_hidden_workflow_ids():
+    if not os.path.exists(API_PROVIDERS_FILE):
+        return set()
+    try:
+        with open(API_PROVIDERS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return set()
+    hidden = set()
+    for provider in raw if isinstance(raw, list) else []:
+        if not isinstance(provider, dict) or str(provider.get("id") or "").strip().lower() != "runninghub":
+            continue
+        for entry in provider.get("rh_workflows") or []:
+            if not isinstance(entry, dict) or entry.get("hidden") is not True:
+                continue
+            key = runninghub_workflow_store_key(entry.get("workflowId") or entry.get("id"))
+            if key:
+                hidden.add(key)
+    return hidden
+
 def runninghub_provider_with_workflow_store(provider):
     if not isinstance(provider, dict) or provider.get("id") != "runninghub":
         return provider
@@ -14317,6 +18556,7 @@ def runninghub_provider_with_workflow_store(provider):
         for item in workflows
         if item.get("hidden") is True and runninghub_workflow_store_key(item.get("workflowId") or item.get("id"))
     }
+    hidden_ids.update(runninghub_saved_hidden_workflow_ids())
     by_id = {
         runninghub_workflow_store_key(item.get("workflowId") or item.get("id")): item
         for item in workflows
@@ -14343,6 +18583,8 @@ def runninghub_provider_workflow_config(workflow_id: str):
     key = runninghub_workflow_store_key(workflow_id)
     if not key:
         return None
+    if key in runninghub_saved_hidden_workflow_ids():
+        return None
     providers = load_api_providers()
     provider = next((item for item in providers if item.get("id") == "runninghub"), None)
     if not provider:
@@ -14351,6 +18593,8 @@ def runninghub_provider_workflow_config(workflow_id: str):
         entry_key = runninghub_workflow_store_key(entry.get("workflowId") or entry.get("id"))
         if entry_key != key:
             continue
+        if entry.get("hidden") is True:
+            return None
         cfg = {
             "workflowId": key,
             "title": entry.get("title") or key,
@@ -14370,8 +18614,6 @@ def runninghub_provider_workflow_config(workflow_id: str):
 
 def runninghub_select_workflow_config(local_cfg, provider_cfg, workflow_id: str = ""):
     static_cfg = runninghub_static_workflow_config(workflow_id)
-    if static_cfg and (isinstance(local_cfg, dict) or isinstance(provider_cfg, dict)):
-        return static_cfg
     if isinstance(local_cfg, dict) and isinstance(provider_cfg, dict):
         try:
             local_updated = int(local_cfg.get("updatedAt") or 0)
@@ -14386,6 +18628,8 @@ def runninghub_select_workflow_config(local_cfg, provider_cfg, workflow_id: str 
         return local_cfg
     if isinstance(provider_cfg, dict):
         return provider_cfg
+    if static_cfg:
+        return static_cfg
     return None
 
 def sync_runninghub_workflow_to_provider(cfg):
@@ -14450,7 +18694,11 @@ def sync_runninghub_workflow_to_provider(cfg):
         entry["enabled"] = True
     if "thumbnail" not in entry:
         entry["thumbnail"] = ""
-    save_api_providers([normalize_provider(item) for item in providers])
+    normalized_providers = [normalize_provider(item) for item in providers]
+    save_api_providers(normalized_providers)
+    runninghub_provider = next((item for item in normalized_providers if item.get("id") == "runninghub"), None)
+    if runninghub_provider:
+        sync_runninghub_provider_workflows_to_static_template(runninghub_provider)
 
 def remove_runninghub_workflow_from_provider(workflow_id: str):
     key = runninghub_workflow_store_key(workflow_id)
@@ -14483,7 +18731,11 @@ def remove_runninghub_workflow_from_provider(workflow_id: str):
             provider["rh_workflows"] = kept
             changed = True
     if changed:
-        save_api_providers([normalize_provider(item) for item in providers])
+        normalized_providers = [normalize_provider(item) for item in providers]
+        save_api_providers(normalized_providers)
+        runninghub_provider = next((item for item in normalized_providers if item.get("id") == "runninghub"), None)
+        if runninghub_provider:
+            sync_runninghub_provider_workflows_to_static_template(runninghub_provider)
 
 def runninghub_workflow_store_key(workflow_id: str) -> str:
     return str(workflow_id or "").strip()
@@ -14782,5 +19034,5 @@ if __name__ == "__main__":
     # 关闭服务端协议级 WebSocket ping：部分客户端（如 PS UXP 面板）不会自动回 pong，
     # 默认 20s ping/20s 超时会把这些连接每隔一会儿就踢掉造成"频繁断连"。
     # 客户端有自己的应用层心跳 + 断线重连兜底，这里禁用协议 ping 更稳。
-    uvicorn.run(app, host="0.0.0.0", port=4000,
+    uvicorn.run(app, host="0.0.0.0", port=3000,
                 ws_ping_interval=None, ws_ping_timeout=None)

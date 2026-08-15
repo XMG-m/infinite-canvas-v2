@@ -1,6 +1,7 @@
 const root = document.getElementById('assetManagerRoot');
 const statusEl = document.getElementById('assetStatus');
 const refreshBtn = document.getElementById('refreshBtn');
+const storageSettingsBtn = document.getElementById('storageSettingsBtn');
 const uploadInput = document.getElementById('assetUploadInput');
 
 const LOCAL_CAPTION_SETTINGS_KEY = 'asset_manager_local_caption_settings_v1';
@@ -109,6 +110,7 @@ let canvasAssetManageMode = false;
 let searchCompositionActive = false;
 let searchRenderTimer = null;
 let lastSearchCompositionEndAt = 0;
+let storageSettingsState = {open:false, tab:'prefs', editor:'', dirs:{}, defaults:{}, kind:'generated', items:[], selected:new Set(), loading:false, loadingMore:false, offset:0, total:0, hasMore:false, pageSize:80, restoreScrollTop:null, classificationPrompt:'', defaultClassificationPrompt:''};
 
 const LOCAL_MEDIA_EXTS = /\.(png|jpe?g|webp|gif|bmp|avif|svg|mp4|webm|mov|m4v|mp3|wav|flac|ogg|m4a|aac)(\?|#|$)/i;
 const SEARCH_INPUT_IDS = new Set(['assetSearch','workflowSearch','promptSearch','localSearch','localUploadSearch','canvasAssetSearch']);
@@ -145,6 +147,282 @@ async function apiJson(url, options={}){
     const data = await res.json().catch(() => ({}));
     if(!res.ok) throw new Error(data.detail || data.message || '操作失败');
     return data;
+}
+const STORAGE_KIND_LABELS = {upload:'上传素材', generated:'生成素材', local:'本地素材'};
+async function openStorageSettings(){
+    storageSettingsState.open = true;
+    storageSettingsState.selected = new Set();
+    renderStorageSettingsModal();
+    try {
+        const [data, promptData] = await Promise.all([
+            apiJson('/api/storage-settings'),
+            apiJson('/api/asset-classification-prompt')
+        ]);
+        storageSettingsState.dirs = data.dirs || {};
+        storageSettingsState.defaults = data.defaults || {};
+        storageSettingsState.classificationPrompt = promptData.prompt || '';
+        storageSettingsState.defaultClassificationPrompt = promptData.default_prompt || '';
+        await loadStorageFiles(storageSettingsState.kind || 'generated');
+    } catch(err){
+        setStatus(err.message || '加载存储设置失败');
+        renderStorageSettingsModal();
+    }
+}
+function closeStorageSettings(){
+    storageSettingsState.open = false;
+    document.getElementById('storageSettingsOverlay')?.remove();
+}
+function syncStorageSettingsInputsToState(){
+    storageSettingsState.dirs = storageSettingsState.dirs || {};
+    ['upload','generated','local'].forEach(kind => {
+        const el = document.getElementById(`storageDir_${kind}`);
+        if(el) storageSettingsState.dirs[kind] = el.value.trim();
+    });
+    const providerEl = document.getElementById('prefCaptionProvider');
+    const modelEl = document.getElementById('prefCaptionModel');
+    const captionEl = document.getElementById('prefCaptionPrompt');
+    const classifyEl = document.getElementById('prefClassifyPrompt');
+    const ruleEl = document.getElementById('prefClassificationRulePrompt');
+    if(providerEl) localCaptionProvider = providerEl.value || '';
+    if(modelEl) localCaptionModel = modelEl.value || '';
+    if(captionEl) localCaptionPrompt = captionEl.value || '描述图片';
+    if(classifyEl) localClassifyPrompt = classifyEl.value || '';
+    if(ruleEl) storageSettingsState.classificationPrompt = ruleEl.value || '';
+}
+async function saveStorageSettings(options={}){
+    syncStorageSettingsInputsToState();
+    normalizeLocalCaptionSettings();
+    writeLocalCaptionSettings();
+    const hasDirInputs = ['upload','generated','local'].some(kind => document.getElementById(`storageDir_${kind}`));
+    const hasClassificationInput = Boolean(document.getElementById('prefClassificationRulePrompt'));
+    const shouldSaveDirs = options.saveDirs ?? hasDirInputs;
+    const shouldSaveClassification = options.saveClassification ?? hasClassificationInput;
+    const tasks = {};
+    if(shouldSaveDirs){
+        const payload = {};
+        ['upload','generated','local'].forEach(kind => {
+            payload[kind] = (storageSettingsState.dirs || {})[kind] || '';
+        });
+        tasks.dirs = apiJson('/api/storage-settings', {
+            method:'PATCH',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(payload)
+        });
+    }
+    if(shouldSaveClassification){
+        tasks.classification = apiJson('/api/asset-classification-prompt', {
+            method:'PATCH',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({prompt:storageSettingsState.classificationPrompt || ''})
+        });
+    }
+    const [data, promptData] = await Promise.all([
+        tasks.dirs || Promise.resolve(null),
+        tasks.classification || Promise.resolve(null)
+    ]);
+    if(data) storageSettingsState.dirs = data.dirs || storageSettingsState.dirs || {};
+    if(promptData) storageSettingsState.classificationPrompt = promptData.prompt || storageSettingsState.classificationPrompt || '';
+    storageSettingsState.selected = new Set();
+    if(data) await loadStorageFiles(storageSettingsState.kind);
+    setStatus('偏好设置已保存');
+}
+async function loadStorageFiles(kind, options={}){
+    const append = Boolean(options.append);
+    const nextKind = kind || 'generated';
+    if(storageSettingsState.loading || storageSettingsState.loadingMore) return;
+    const currentGrid = document.querySelector('[data-storage-file-grid]');
+    const keepScrollTop = append && currentGrid ? currentGrid.scrollTop : null;
+    storageSettingsState.kind = nextKind;
+    if(append){
+        if(!storageSettingsState.hasMore) return;
+        storageSettingsState.loadingMore = true;
+    } else {
+        storageSettingsState.items = [];
+        storageSettingsState.offset = 0;
+        storageSettingsState.total = 0;
+        storageSettingsState.hasMore = false;
+        storageSettingsState.selected = new Set();
+        storageSettingsState.loading = true;
+    }
+    if(!append) renderStorageSettingsModal();
+    try {
+        const offset = append ? storageSettingsState.offset : 0;
+        const limit = storageSettingsState.pageSize || 80;
+        const data = await apiJson(`/api/storage-files?kind=${encodeURIComponent(storageSettingsState.kind)}&offset=${encodeURIComponent(offset)}&limit=${encodeURIComponent(limit)}`);
+        const items = data.items || [];
+        storageSettingsState.items = append ? [...storageSettingsState.items, ...items] : items;
+        storageSettingsState.offset = offset + items.length;
+        storageSettingsState.total = Number(data.total || storageSettingsState.items.length || 0);
+        storageSettingsState.hasMore = Boolean(data.has_more);
+        storageSettingsState.selected = new Set([...storageSettingsState.selected].filter(id => storageSettingsState.items.some(item => item.id === id)));
+    } finally {
+        storageSettingsState.loading = false;
+        storageSettingsState.loadingMore = false;
+        storageSettingsState.restoreScrollTop = keepScrollTop;
+        renderStorageSettingsModal();
+    }
+}
+function handleStorageFileGridScroll(event){
+    const grid = event.currentTarget;
+    if(!grid || storageSettingsState.loading || storageSettingsState.loadingMore || !storageSettingsState.hasMore) return;
+    if(grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 260){
+        loadStorageFiles(storageSettingsState.kind, {append:true}).catch(err => setStatus(err.message || '加载更多图片失败'));
+    }
+}
+function renderStorageSettingsModal(){
+    if(!storageSettingsState.open) return;
+    normalizeLocalCaptionSettings();
+    const providers = localCaptionProviders();
+    const models = localCaptionModels();
+    let overlay = document.getElementById('storageSettingsOverlay');
+    if(!overlay){
+        overlay = document.createElement('div');
+        overlay.id = 'storageSettingsOverlay';
+        overlay.className = 'storage-settings-overlay';
+        document.body.appendChild(overlay);
+    }
+    const dirs = storageSettingsState.dirs || {};
+    const kind = storageSettingsState.kind || 'generated';
+    const selectedCount = storageSettingsState.selected.size;
+    const rows = ['upload','generated','local'].map(key => `
+        <label class="storage-dir-row">
+            <span>${STORAGE_KIND_LABELS[key]}</span>
+            <input id="storageDir_${key}" value="${escapeAttr(dirs[key] || '')}" placeholder="${escapeAttr(storageSettingsState.defaults?.[key] || '')}">
+        </label>
+    `).join('');
+    const tabs = ['generated','upload','local'].map(key => `
+        <button class="${kind === key ? 'active' : ''}" type="button" data-storage-kind="${key}">
+            <span>${STORAGE_KIND_LABELS[key]}</span>
+        </button>
+    `).join('');
+    const loadedCount = storageSettingsState.items.length;
+    const cards = storageSettingsState.loading
+        ? `<div class="storage-empty">正在读取目录...</div>`
+        : storageSettingsState.items.length
+        ? storageSettingsState.items.map(item => `
+            <label class="storage-file-card ${storageSettingsState.selected.has(item.id) ? 'selected' : ''}">
+                <input type="checkbox" data-storage-file="${escapeAttr(item.id)}" data-storage-rel="${escapeAttr(item.rel)}" ${storageSettingsState.selected.has(item.id) ? 'checked' : ''}>
+                <img src="${escapeAttr(item.url)}" alt="">
+                <span title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</span>
+                <em>${formatFileSize(item.size)}${item.width ? ` · ${item.width}×${item.height}` : ''}</em>
+            </label>
+        `).join('') + (storageSettingsState.hasMore || storageSettingsState.loadingMore
+            ? `<div class="storage-load-more">${storageSettingsState.loadingMore ? '继续加载中...' : `已加载 ${loadedCount} / ${storageSettingsState.total || loadedCount}，向下滚动继续`}</div>`
+            : `<div class="storage-load-more done">已加载全部 ${loadedCount} 张</div>`)
+        : `<div class="storage-empty">这个目录里暂时没有图片</div>`;
+    const activePrefTab = storageSettingsState.tab || 'prefs';
+    const captionOpen = storageSettingsState.editor === 'caption';
+    const classifyOpen = storageSettingsState.editor === 'classify';
+    const prefsBody = `
+        <div class="asset-pref-section">
+            <div class="asset-pref-title"><i data-lucide="wand-sparkles"></i><span>基础偏好</span></div>
+            <div class="asset-pref-grid">
+                <label class="storage-dir-row">
+                    <span>平台</span>
+                    <select id="prefCaptionProvider">
+                        ${providers.length ? providers.map(p => `<option value="${escapeAttr(p.id)}" ${p.id === localCaptionProvider ? 'selected' : ''}>${escapeHtml(p.name || p.id)}</option>`).join('') : '<option value="">暂无聊天平台</option>'}
+                    </select>
+                </label>
+                <label class="storage-dir-row">
+                    <span>模型</span>
+                    <select id="prefCaptionModel">
+                        ${models.length ? models.map(m => `<option value="${escapeAttr(m)}" ${m === localCaptionModel ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('') : '<option value="">暂无模型</option>'}
+                    </select>
+                </label>
+            </div>
+        </div>
+        <div class="asset-pref-section">
+            <button class="asset-pref-fold ${captionOpen ? 'open' : ''}" type="button" data-pref-editor="caption">
+                <span><i data-lucide="message-square-text"></i><b>反推提示词</b></span>
+                <em>${escapeHtml(localCaptionPrompt || '描述图片')}</em>
+                <i data-lucide="${captionOpen ? 'chevron-up' : 'chevron-down'}"></i>
+            </button>
+            ${captionOpen ? `
+                <div class="asset-pref-editor">
+                    <label class="storage-dir-row">
+                        <span>反推提示词</span>
+                        <textarea id="prefCaptionPrompt" placeholder="描述图片">${escapeHtml(localCaptionPrompt || '描述图片')}</textarea>
+                    </label>
+                    <div class="asset-pref-editor-actions">
+                        <button class="asset-btn primary" type="button" data-pref-editor-save="caption"><i data-lucide="save"></i><span>保存</span></button>
+                    </div>
+                </div>
+            ` : ''}
+            <button class="asset-pref-fold ${classifyOpen ? 'open' : ''}" type="button" data-pref-editor="classify">
+                <span><i data-lucide="tags"></i><b>智能分类提示词</b></span>
+                <em>编辑分类规则和追加要求</em>
+                <i data-lucide="${classifyOpen ? 'chevron-up' : 'chevron-down'}"></i>
+            </button>
+            ${classifyOpen ? `
+                <div class="asset-pref-editor">
+                    <label class="storage-dir-row">
+                        <span>智能分类追加要求</span>
+                        <textarea id="prefClassifyPrompt" placeholder="可追加分类要求，例如：增加家装风格、镜头焦段、商业用途、人物年龄段、产品材质。">${escapeHtml(localClassifyPrompt || '')}</textarea>
+                    </label>
+                    <label class="storage-dir-row">
+                        <span>智能分类规则 <button class="asset-inline-link" type="button" data-class-rule-reset>恢复内置规则</button></span>
+                        <textarea id="prefClassificationRulePrompt" class="asset-pref-rule-textarea" placeholder="这里显示内置分类提示词，可按你的素材体系编辑后保存。">${escapeHtml(storageSettingsState.classificationPrompt || storageSettingsState.defaultClassificationPrompt || '')}</textarea>
+                    </label>
+                    <div class="asset-pref-editor-actions">
+                        <button class="asset-btn primary" type="button" data-pref-editor-save="classify"><i data-lucide="save"></i><span>保存</span></button>
+                    </div>
+                </div>
+            ` : ''}
+        </div>
+    `;
+    const manageBody = `
+        <div class="asset-pref-section">
+            <div class="asset-pref-title"><i data-lucide="folder-cog"></i><span>保存目录</span></div>
+            <div class="storage-dir-grid">${rows}</div>
+            <div class="storage-settings-actions inline">
+                <button class="asset-btn primary" type="button" data-storage-save><i data-lucide="save"></i><span>保存目录</span></button>
+            </div>
+        </div>
+        <div class="storage-file-head">
+            <div class="storage-tabs">${tabs}</div>
+            <div class="storage-file-actions">
+                <button class="asset-btn" type="button" data-storage-select-all ${storageSettingsState.items.length ? '' : 'disabled'}><i data-lucide="check-square"></i><span>全选</span></button>
+                <button class="asset-btn danger" type="button" data-storage-delete ${selectedCount ? '' : 'disabled'}><i data-lucide="trash-2"></i><span>删除 ${selectedCount || ''}</span></button>
+            </div>
+        </div>
+        <div class="storage-file-grid" data-storage-file-grid>${cards}</div>
+    `;
+    overlay.innerHTML = `
+        <div class="storage-settings-modal">
+            <div class="storage-settings-head">
+                <div>
+                    <strong>偏好设置</strong>
+                    <span>分开管理默认反推设置和素材目录文件。</span>
+                </div>
+                <button type="button" data-storage-close><i data-lucide="x"></i></button>
+            </div>
+            <div class="asset-pref-tabs">
+                <button class="${activePrefTab === 'prefs' ? 'active' : ''}" type="button" data-pref-tab="prefs"><i data-lucide="sliders-horizontal"></i><span>偏好设置</span></button>
+                <button class="${activePrefTab === 'manage' ? 'active' : ''}" type="button" data-pref-tab="manage"><i data-lucide="images"></i><span>素材管理</span></button>
+            </div>
+            <div class="asset-pref-body">${activePrefTab === 'manage' ? manageBody : prefsBody}</div>
+        </div>
+    `;
+    const fileGrid = overlay.querySelector('[data-storage-file-grid]');
+    fileGrid?.addEventListener('scroll', handleStorageFileGridScroll, {passive:true});
+    if(fileGrid && storageSettingsState.restoreScrollTop !== null){
+        fileGrid.scrollTop = storageSettingsState.restoreScrollTop;
+        storageSettingsState.restoreScrollTop = null;
+    }
+    refreshIcons();
+}
+async function deleteSelectedStorageFiles(){
+    const selected = storageSettingsState.items.filter(item => storageSettingsState.selected.has(item.id));
+    if(!selected.length) return;
+    if(!confirm(`确认删除 ${selected.length} 张图片？此操作会删除磁盘文件。`)) return;
+    const data = await apiJson('/api/storage-files/delete', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({kind:storageSettingsState.kind, items:selected.map(item => item.rel)})
+    });
+    storageSettingsState.selected.clear();
+    await loadStorageFiles(storageSettingsState.kind);
+    setStatus(`已删除 ${data.removed || 0} 个文件`);
 }
 function formatDate(value){
     const num = Number(value || 0);
@@ -421,12 +699,27 @@ function assetKindLabel(item){
     if(kind === 'text') return '文本';
     return '图片';
 }
+// 缩略图走服务端缩放代理（/api/media-preview），把大原图降到 ~256px 再传给浏览器。素材多时滚动只解码小图，
+// 不再因为加载/解码整张原图而卡。仅对本地 /output、/assets 的图片/视频生效，其它地址原样返回。
+function assetPreviewUrl(url, w=256){
+    const raw = String(url || '');
+    if(!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return raw;
+    let path = raw;
+    if(/^https?:\/\//i.test(raw)){
+        try { path = new URL(raw).pathname; } catch(e) { return raw; }
+    }
+    if(!(path.startsWith('/output/') || path.startsWith('/assets/'))) return raw;
+    if(!/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|mp4|webm|mov|m4v|mkv)(\?|#|$)/i.test(path)) return raw;
+    const width = Math.max(64, Math.min(2048, Math.round(Number(w) || 256)));
+    return `/api/media-preview?w=${width}&url=${encodeURIComponent(path)}`;
+}
 function assetThumb(item){
     const kind = assetKind(item);
-    if(kind === 'video') return `<video src="${escapeAttr(item.url)}" muted preload="metadata" playsinline></video>`;
+    // 视频用 poster（服务端生成的一帧）+ preload=none：不再为每个视频加载元数据，素材多时滚动顺畅。
+    if(kind === 'video') return `<video src="${escapeAttr(item.url)}" poster="${escapeAttr(assetPreviewUrl(item.url, 256))}" muted preload="none" playsinline></video>`;
     if(kind === 'audio') return `<div class="asset-file-icon"><i data-lucide="file-audio"></i><span>音频</span></div>`;
     if(kind === 'text') return `<div class="asset-file-icon"><i data-lucide="file-text"></i><span>文本</span></div>`;
-    return `<img src="${escapeAttr(item.url)}" alt="${escapeAttr(item.name || 'asset')}" loading="lazy">`;
+    return `<img src="${escapeAttr(assetPreviewUrl(item.url, 256))}" alt="${escapeAttr(item.name || 'asset')}" loading="lazy" decoding="async">`;
 }
 function workflowThumb(item){
     return `<div class="asset-file-icon workflow-file-icon"><i data-lucide="workflow"></i><span>${escapeHtml(workflowKindLabel(item))}</span></div>`;
@@ -661,7 +954,7 @@ function activeCanvasAssetCategoryInfo(){
 }
 function defaultCanvasAssetCategory(){
     const cats = canvasAssetCategories();
-    return cats.find(cat => Number(cat.count || 0) > 0)?.id || cats[0]?.id || 'smart';
+    return cats.find(cat => Number(cat.canvas_count || 0) > 0)?.id || cats[0]?.id || 'smart';
 }
 function uniqueCanvasAssets(items){
     const seen = new Set();
@@ -681,6 +974,11 @@ function canvasAssetsForCategory(categoryId=activeCanvasAssetCategory){
     let list = Array.isArray(canvasAssetsData.canvases) ? canvasAssetsData.canvases.slice() : [];
     list = list.filter(canvas => (canvas.kind || 'classic') === categoryId);
     return list.sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN', {numeric:true, sensitivity:'base'}));
+}
+function canvasAssetOpenUrl(canvas){
+    if(!canvas?.id) return '';
+    const id = encodeURIComponent(canvas.id);
+    return canvas.kind === 'smart' ? `/static/smart-canvas.html?id=${id}` : `/static/canvas.html?id=${id}`;
 }
 function activeCanvasAssetCanvas(){
     if(!activeCanvasAssetCanvasId) return null;
@@ -858,7 +1156,6 @@ function selectedCanvasAsset(){
     const items = currentCanvasAssetItems();
     return items.find(item => item.id === selectedCanvasAssetId) || items[0] || null;
 }
-// 批量管理选择统一走这里，保证复选框和卡片点击都能再次取消。
 function toggleSelectionSet(set, id){
     if(!id) return false;
     if(set.has(id)){
@@ -887,6 +1184,24 @@ function managedSelectionTarget(target){
         const id = check?.dataset.localCheck || card?.dataset.localCard || '';
         if(id) return {kind:'local', id};
     }
+    if(activeTab === 'workflows' && workflowManageMode){
+        const check = target.closest?.('[data-workflow-check]');
+        const card = target.closest?.('[data-workflow-card]');
+        const id = check?.dataset.workflowCheck || card?.dataset.workflowCard || '';
+        if(id) return {kind:'workflow', id};
+    }
+    if(activeTab === 'prompts' && promptManageMode){
+        const check = target.closest?.('[data-prompt-check]');
+        const row = target.closest?.('[data-prompt-row]');
+        const id = check?.dataset.promptCheck || row?.dataset.promptRow || '';
+        if(id) return {kind:'prompt', id};
+    }
+    if(activeTab === 'canvas-assets' && canvasAssetManageMode){
+        const check = target.closest?.('[data-canvas-asset-check]');
+        const card = target.closest?.('[data-canvas-asset-card]');
+        const id = check?.dataset.canvasAssetCheck || card?.dataset.canvasAssetCard || '';
+        if(id) return {kind:'canvasAsset', id};
+    }
     return null;
 }
 function applyManagedSelection(kind, id){
@@ -899,6 +1214,17 @@ function applyManagedSelection(kind, id){
     } else if(kind === 'local'){
         const selected = toggleSelectionSet(selectedLocalIds, id);
         selectedLocalId = selected ? id : (selectedLocalId === id ? '' : selectedLocalId);
+    } else if(kind === 'workflow'){
+        const selected = toggleSelectionSet(selectedWorkflowIds, id);
+        selectedWorkflowId = selected ? id : (selectedWorkflowId === id ? '' : selectedWorkflowId);
+    } else if(kind === 'prompt'){
+        const selected = toggleSelectionSet(selectedPromptIds, id);
+        selectedPromptId = selected ? id : (selectedPromptId === id ? '' : selectedPromptId);
+        promptEditMode = false;
+        promptCreateMode = false;
+    } else if(kind === 'canvasAsset'){
+        const selected = toggleSelectionSet(selectedCanvasAssetIds, id);
+        selectedCanvasAssetId = selected ? id : (selectedCanvasAssetId === id ? '' : selectedCanvasAssetId);
     }
     pendingBatchDelete = '';
 }
@@ -964,6 +1290,22 @@ function normalizeCanvasAssetState(){
     if(selectedCanvasAssetId && !items.some(item => item.id === selectedCanvasAssetId)) selectedCanvasAssetId = '';
     if(!selectedCanvasAssetId && items.length) selectedCanvasAssetId = items[0].id;
     selectedCanvasAssetIds = new Set([...selectedCanvasAssetIds].filter(id => findCanvasAssetItem(id)));
+}
+async function refreshCanvasAssets(){
+    try {
+        setStatus('正在刷新画布资产...');
+        const data = await apiJson('/api/canvas-assets');
+        canvasAssetsData = {
+            categories:Array.isArray(data.categories) ? data.categories : [],
+            canvases:Array.isArray(data.canvases) ? data.canvases : [],
+            items:Array.isArray(data.items) ? data.items : []
+        };
+        normalizeCanvasAssetState();
+        render();
+        setStatus('画布资产已刷新');
+    } catch(err) {
+        setStatus(err.message || '刷新画布资产失败');
+    }
 }
 async function loadAll(){
     setStatus('加载中...');
@@ -1051,7 +1393,7 @@ function renderCanvasAssetsManager(){
     normalizeCanvasAssetState();
     const items = currentCanvasAssetItems();
     const groups = groupCanvasAssetItems(items);
-    const total = (canvasAssetsData.items || []).length;
+    const total = uniqueCanvasAssets(canvasAssetsData.items || []).length;
     const detail = selectedCanvasAsset();
     root.innerHTML = `
         <aside class="asset-panel asset-nav">
@@ -1070,6 +1412,7 @@ function renderCanvasAssetsManager(){
                     <span>${canvasAssetViewSubtitle(items)}</span>
                 </div>
                 <div class="asset-tools">
+                    <button class="asset-btn" type="button" data-canvas-asset-refresh title="重新读取画布中的图片、视频、音频资源"><i data-lucide="refresh-cw"></i><span>刷新资源</span></button>
                     <label class="asset-search-wrap"><i data-lucide="search"></i><input id="canvasAssetSearch" class="asset-search" type="search" value="${escapeAttr(canvasAssetQuery)}" placeholder="搜索画布资产"></label>
                     <select id="canvasAssetSort" class="manage-select canvas-sort-select" title="排序方法">
                         <option value="canvas_asc" ${canvasAssetSort === 'canvas_asc' ? 'selected' : ''}>画布名称</option>
@@ -1092,7 +1435,7 @@ function renderCanvasAssetsManager(){
             <div class="content-scroll">
                 <div class="asset-grid">
                     ${groups.map(group => renderCanvasAssetGroup(group)).join('')}
-                    ${items.length ? '' : '<div class="empty-state">当前分类没有可下载的画布资产。可以切换分类，或在画布中生成/导入图片、视频、音频后再查看。</div>'}
+                    ${items.length ? '' : '<div class="empty-state">当前分类没有可下载的画布资产。可以点击“刷新资源”，或在画布中生成/导入图片、视频、音频后再查看。</div>'}
                 </div>
             </div>
         </section>
@@ -1413,8 +1756,8 @@ function renderLocalUploadCard(item){
     const hasCaption = assetKind(item) === 'image' && String(item.caption || '').trim();
     return `<article class="asset-card ${item.id === selectedLocalUploadId ? 'active' : ''}" data-localup-card="${escapeAttr(item.id)}">
         <input class="asset-card-check" type="checkbox" data-localup-check="${escapeAttr(item.id)}" ${selectedLocalUploadIds.has(item.id) ? 'checked' : ''}>
-        <div class="asset-thumb" data-localup-check="${escapeAttr(item.id)}">${assetThumb(item)}</div>
-        <div class="asset-card-body" data-localup-check="${escapeAttr(item.id)}">
+        <div class="asset-thumb">${assetThumb(item)}</div>
+        <div class="asset-card-body">
             <div class="asset-card-name" data-localup-rename="${escapeAttr(item.id)}" title="${escapeAttr(item.name || '')}">${escapeHtml(item.name || '本地素材')}</div>
             <div class="asset-card-meta">${escapeHtml(assetKindLabel(item))} · ${escapeHtml(formatFileSize(item.size))}${hasCaption ? ' · 有提示词' : ''}</div>
         </div>
@@ -1465,6 +1808,19 @@ function renderLocalUploadDetail(item){
             </div>
         </div>
     `;
+}
+function refreshLocalUploadSelectionOnly(){
+    document.querySelectorAll('[data-localup-card]').forEach(card => {
+        card.classList.toggle('active', card.dataset.localupCard === selectedLocalUploadId);
+    });
+    document.querySelectorAll('[data-localup-check]').forEach(input => {
+        input.checked = selectedLocalUploadIds.has(input.dataset.localupCheck);
+    });
+    const detail = root.querySelector('.asset-detail');
+    if(detail){
+        detail.innerHTML = renderLocalUploadDetail(findLocalUpload(selectedLocalUploadId));
+        refreshIcons();
+    }
 }
 function renderLocalFolderBranch(folder, depth=0){
     const active = folder.id === activeLocalFolderId;
@@ -1834,8 +2190,8 @@ function renderAssetTreeInlineEdit(kind){
 function renderAssetCard(item){
     return `<article class="asset-card ${item.id === selectedAssetId ? 'active' : ''}" data-asset-card="${escapeAttr(item.id)}">
         <input class="asset-card-check" type="checkbox" data-asset-check="${escapeAttr(item.id)}" ${selectedAssetIds.has(item.id) ? 'checked' : ''}>
-        <div class="asset-thumb" data-asset-check="${escapeAttr(item.id)}">${assetThumb(item)}</div>
-        <div class="asset-card-body" data-asset-check="${escapeAttr(item.id)}">
+        <div class="asset-thumb">${assetThumb(item)}</div>
+        <div class="asset-card-body">
             <div class="asset-card-name" title="${escapeAttr(item.name || '')}">${escapeHtml(item.name || 'asset')}</div>
             <div class="asset-card-meta">${escapeHtml(assetKindLabel(item))} · ${escapeHtml(formatDate(item.created_at))}</div>
         </div>
@@ -2153,11 +2509,11 @@ function renderPromptDetail(item, readonly){
             </div>
             <section class="prompt-block">
                 <div class="prompt-block-head"><span>正向提示词</span><span>${String(item.positive || '').length} 字符</span></div>
-                <div class="prompt-block-body">${escapeHtml(item.positive || '未填写')}</div>
+                <textarea class="prompt-block-body" readonly spellcheck="false">${escapeHtml(item.positive || '未填写')}</textarea>
             </section>
             <section class="prompt-block">
                 <div class="prompt-block-head"><span>负向提示词</span><span>${String(item.negative || '').length} 字符</span></div>
-                <div class="prompt-block-body negative">${escapeHtml(item.negative || '未填写')}</div>
+                <textarea class="prompt-block-body negative" readonly spellcheck="false">${escapeHtml(item.negative || '未填写')}</textarea>
             </section>
             ${params.length ? `<div class="params-list">${params.map(([key, value]) => `<div class="param-row"><strong>${escapeHtml(key)}</strong><span>${escapeHtml(value)}</span></div>`).join('')}</div>` : ''}
         </div>
@@ -2301,13 +2657,13 @@ function copySelectedAssetsToCanvas(){
         .map(canvasInboxAssetFromItem);
     if(!items.length){ setStatus('没有可复制的素材'); return; }
     try {
-        // 写入跨页 inbox，智能画布页按 Ctrl+V 读取并批量粘贴；不写系统剪贴板。
+        // 写入跨页剪贴板，画布页按 Ctrl+V 读取并批量粘贴
         localStorage.setItem(SMART_CANVAS_ASSET_INBOX_KEY, JSON.stringify({items, ts: Date.now()}));
     } catch(err){
         setStatus('复制失败：' + (err?.message || err));
         return;
     }
-    setStatus(`已发送 ${items.length} 个素材到智能画布粘贴队列，切到智能画布后按 Ctrl+V`);
+    setStatus(`已复制 ${items.length} 个素材，去智能画布按 Ctrl+V 粘贴`);
 }
 async function downloadSelectedAssets(){
     const items = [...selectedAssetIds].map(id => findAssetItem(id)).filter(it => it?.url);
@@ -2375,7 +2731,7 @@ function copySelectedLocalUploadsToCanvas(){
         setStatus('复制失败：' + (err?.message || err));
         return;
     }
-    setStatus(`已发送 ${items.length} 个本地素材到智能画布粘贴队列，切到智能画布后按 Ctrl+V`);
+    setStatus(`已复制 ${items.length} 个素材，去智能画布按 Ctrl+V 粘贴`);
 }
 function renderLocalUploadClipboardBar(){
     if(!localUploadClipboard?.ids?.length) return '';
@@ -2780,7 +3136,68 @@ async function saveLocalUploadCaption(id){
 }
 async function handleClick(event){
     const target = event.target;
-    // pointerdown 已处理过的选择点击，click 阶段只负责拦截，防止又切回原状态。
+    if(target.closest?.('[data-storage-close]')){ closeStorageSettings(); return; }
+    const prefTabBtn = target.closest?.('[data-pref-tab]');
+    if(prefTabBtn){
+        syncStorageSettingsInputsToState();
+        storageSettingsState.tab = prefTabBtn.dataset.prefTab || 'prefs';
+        storageSettingsState.editor = '';
+        renderStorageSettingsModal();
+        return;
+    }
+    const prefEditorSaveBtn = target.closest?.('[data-pref-editor-save]');
+    if(prefEditorSaveBtn){
+        try {
+            const editor = prefEditorSaveBtn.dataset.prefEditorSave || '';
+            await saveStorageSettings({saveDirs:false, saveClassification:editor === 'classify'});
+            storageSettingsState.editor = '';
+            renderStorageSettingsModal();
+        } catch(err){
+            setStatus(err.message || '保存偏好设置失败');
+        }
+        return;
+    }
+    const prefEditorBtn = target.closest?.('[data-pref-editor]');
+    if(prefEditorBtn){
+        syncStorageSettingsInputsToState();
+        const editor = prefEditorBtn.dataset.prefEditor || '';
+        storageSettingsState.editor = storageSettingsState.editor === editor ? '' : editor;
+        renderStorageSettingsModal();
+        return;
+    }
+    if(target.closest?.('[data-storage-save]')){
+        try { await saveStorageSettings({saveDirs:true, saveClassification:false}); }
+        catch(err){ setStatus(err.message || '保存存储设置失败'); }
+        return;
+    }
+    const storageKindBtn = target.closest?.('[data-storage-kind]');
+    if(storageKindBtn){
+        await loadStorageFiles(storageKindBtn.dataset.storageKind || 'generated');
+        return;
+    }
+    const storageFileInput = target.closest?.('[data-storage-file]');
+    if(storageFileInput){
+        const id = storageFileInput.dataset.storageFile || '';
+        if(storageFileInput.checked) storageSettingsState.selected.add(id);
+        else storageSettingsState.selected.delete(id);
+        renderStorageSettingsModal();
+        return;
+    }
+    if(target.closest?.('[data-storage-select-all]')){
+        storageSettingsState.items.forEach(item => storageSettingsState.selected.add(item.id));
+        renderStorageSettingsModal();
+        return;
+    }
+    if(target.closest?.('[data-storage-delete]')){
+        try { await deleteSelectedStorageFiles(); }
+        catch(err){ setStatus(err.message || '删除文件失败'); }
+        return;
+    }
+    if(target.closest?.('[data-class-rule-reset]')){
+        const ta = document.getElementById('prefClassificationRulePrompt');
+        if(ta) ta.value = storageSettingsState.defaultClassificationPrompt || '';
+        return;
+    }
     if(guardMatchesManagedSelection(target)){
         event.preventDefault();
         event.stopPropagation();
@@ -2825,6 +3242,49 @@ async function handleClick(event){
             selectedLocalId = selected ? id : (selectedLocalId === id ? '' : selectedLocalId);
             pendingBatchDelete = '';
             render();
+            return;
+        }
+    }
+    if(activeTab === 'workflows' && workflowManageMode){
+        const workflowCheck = target.closest?.('[data-workflow-check]');
+        const workflowCard = target.closest?.('[data-workflow-card]');
+        if(workflowCheck || workflowCard){
+            event.preventDefault();
+            event.stopPropagation();
+            const id = workflowCheck?.dataset.workflowCheck || workflowCard?.dataset.workflowCard || '';
+            const selected = toggleSelectionSet(selectedWorkflowIds, id);
+            selectedWorkflowId = selected ? id : (selectedWorkflowId === id ? '' : selectedWorkflowId);
+            pendingBatchDelete = '';
+            render();
+            return;
+        }
+    }
+    if(activeTab === 'prompts' && promptManageMode){
+        const promptCheck = target.closest?.('[data-prompt-check]');
+        const promptRow = target.closest?.('[data-prompt-row]');
+        if(promptCheck || promptRow){
+            event.preventDefault();
+            event.stopPropagation();
+            const id = promptCheck?.dataset.promptCheck || promptRow?.dataset.promptRow || '';
+            const selected = toggleSelectionSet(selectedPromptIds, id);
+            selectedPromptId = selected ? id : (selectedPromptId === id ? '' : selectedPromptId);
+            promptEditMode = false;
+            promptCreateMode = false;
+            pendingBatchDelete = '';
+            render();
+            return;
+        }
+    }
+    if(activeTab === 'canvas-assets' && canvasAssetManageMode){
+        const canvasCheck = target.closest?.('[data-canvas-asset-check]');
+        const canvasCard = target.closest?.('[data-canvas-asset-card]');
+        if(canvasCheck || canvasCard){
+            event.preventDefault();
+            event.stopPropagation();
+            const id = canvasCheck?.dataset.canvasAssetCheck || canvasCard?.dataset.canvasAssetCard || '';
+            const selected = toggleSelectionSet(selectedCanvasAssetIds, id);
+            selectedCanvasAssetId = selected ? id : (selectedCanvasAssetId === id ? '' : selectedCanvasAssetId);
+            refreshCanvasAssetSelectionOnly();
             return;
         }
     }
@@ -2905,12 +3365,10 @@ async function handleClick(event){
     if(localUpDeleteOne){ await deleteLocalAssets([localUpDeleteOne.dataset.localupDeleteOne || '']); return; }
     const localUpCheck = target.closest?.('[data-localup-check]');
     if(localUpCheck){
-        event.preventDefault();
-        event.stopPropagation();
         const id = localUpCheck.dataset.localupCheck || '';
         const selected = toggleSelectionSet(selectedLocalUploadIds, id);
-        if(selected) selectedLocalUploadId = id;
-        else if(selectedLocalUploadId === id) selectedLocalUploadId = '';
+        selectedLocalUploadId = selected ? id : (selectedLocalUploadId === id ? '' : selectedLocalUploadId);
+        pendingBatchDelete = '';
         render();
         return;
     }
@@ -2924,10 +3382,13 @@ async function handleClick(event){
         if(localUploadManageMode){
             const selected = toggleSelectionSet(selectedLocalUploadIds, id);
             selectedLocalUploadId = selected ? id : (selectedLocalUploadId === id ? '' : selectedLocalUploadId);
+            pendingBatchDelete = '';
+            render();
         } else {
             selectedLocalUploadId = id;
+            pendingBatchDelete = '';
+            refreshLocalUploadSelectionOnly();
         }
-        render();
         return;
     }
     if(target.closest?.('[data-local-pick-folder]')){ await registerSharedFolder(); return; }
@@ -2955,6 +3416,7 @@ async function handleClick(event){
         render();
         return;
     }
+    if(target.closest?.('[data-canvas-asset-refresh]')){ await refreshCanvasAssets(); return; }
     if(target.closest?.('[data-canvas-asset-select-all]')){ currentCanvasAssetItems().forEach(item => selectedCanvasAssetIds.add(item.id)); render(); return; }
     if(target.closest?.('[data-canvas-asset-clear-selection]')){ selectedCanvasAssetIds.clear(); render(); return; }
     if(target.closest?.('[data-canvas-asset-download-selected]')){ await downloadCanvasAssetItems([...selectedCanvasAssetIds]); return; }
@@ -2964,13 +3426,26 @@ async function handleClick(event){
     if(canvasAssetOpen){ const it = findCanvasAssetItem(canvasAssetOpen.dataset.canvasAssetOpen || ''); if(it?.url) window.open(it.url, '_blank', 'noopener'); return; }
     const canvasAssetCopy = target.closest?.('[data-canvas-asset-copy]');
     if(canvasAssetCopy){ const it = findCanvasAssetItem(canvasAssetCopy.dataset.canvasAssetCopy || ''); const ok = await copyTextToClipboard(it?.url || ''); setStatus(ok ? '已复制画布资产链接' : '复制失败'); return; }
-    if(target.closest?.('[data-canvas-asset-check]')) return;
+    const canvasAssetCheck = target.closest?.('[data-canvas-asset-check]');
+    if(canvasAssetCheck){
+        event.preventDefault();
+        event.stopPropagation();
+        if(canvasAssetManageMode){
+            const id = canvasAssetCheck.dataset.canvasAssetCheck || '';
+            const selected = toggleSelectionSet(selectedCanvasAssetIds, id);
+            selectedCanvasAssetId = selected ? id : (selectedCanvasAssetId === id ? '' : selectedCanvasAssetId);
+            refreshCanvasAssetSelectionOnly();
+        }
+        return;
+    }
     const canvasAssetCard = target.closest?.('[data-canvas-asset-card]');
     if(canvasAssetCard){
         const id = canvasAssetCard.dataset.canvasAssetCard || '';
-        selectedCanvasAssetId = id;
         if(canvasAssetManageMode){
-            if(selectedCanvasAssetIds.has(id)) selectedCanvasAssetIds.delete(id); else selectedCanvasAssetIds.add(id);
+            const selected = toggleSelectionSet(selectedCanvasAssetIds, id);
+            selectedCanvasAssetId = selected ? id : (selectedCanvasAssetId === id ? '' : selectedCanvasAssetId);
+        } else {
+            selectedCanvasAssetId = id;
         }
         refreshCanvasAssetSelectionOnly();
         return;
@@ -3005,6 +3480,7 @@ async function handleClick(event){
             const id = localCheck.dataset.localCheck || '';
             const selected = toggleSelectionSet(selectedLocalIds, id);
             selectedLocalId = selected ? id : (selectedLocalId === id ? '' : selectedLocalId);
+            pendingBatchDelete = '';
             render();
         }
         return;
@@ -3018,6 +3494,7 @@ async function handleClick(event){
         } else {
             selectedLocalId = id;
         }
+        pendingBatchDelete = '';
         render();
         return;
     }
@@ -3290,7 +3767,21 @@ async function handleClick(event){
     const promptCat = target.closest?.('[data-prompt-cat]');
     if(promptCat){ activePromptLibraryId = promptCat.dataset.promptCatLib || activePromptLibraryId; activePromptCategory = promptCat.dataset.promptCat || 'all'; promptTreeFocus = 'category'; selectedPromptId = ''; promptCreateMode = false; promptEditMode = false; selectedPromptIds.clear(); render(); return; }
     const promptRow = target.closest?.('[data-prompt-row]');
-    if(promptRow){ selectedPromptId = promptRow.dataset.promptRow || ''; promptEditMode = false; promptCreateMode = false; pendingDeletePromptId = ''; render(); return; }
+    if(promptRow){
+        const id = promptRow.dataset.promptRow || '';
+        if(promptManageMode){
+            const selected = toggleSelectionSet(selectedPromptIds, id);
+            selectedPromptId = selected ? id : (selectedPromptId === id ? '' : selectedPromptId);
+        } else {
+            selectedPromptId = id;
+        }
+        promptEditMode = false;
+        promptCreateMode = false;
+        pendingDeletePromptId = '';
+        pendingBatchDelete = '';
+        render();
+        return;
+    }
 }
 function openAssetItem(id){
     const item = findAssetItem(id);
@@ -4087,7 +4578,6 @@ async function deleteSelectedPrompts(){
     pendingBatchDelete = '';
     render();
 }
-// 先于原生 checkbox/change 处理选择，避免点复选框和点图片走出两套状态。
 root.addEventListener('pointerdown', event => {
     if(event.button !== 0) return;
     const target = managedSelectionTarget(event.target);
@@ -4102,6 +4592,10 @@ root.addEventListener('click', event => {
     handleClick(event).catch(err => setStatus(err.message || '操作失败'));
 });
 document.addEventListener('click', event => {
+    if(event.target.closest?.('#storageSettingsOverlay')){
+        handleClick(event).catch(err => setStatus(err.message || '操作失败'));
+        return;
+    }
     if(event.target.closest?.('.asset-lightbox') && !event.target.closest?.('.asset-lightbox-image,.asset-lightbox-video')) closeDetailPreview();
 });
 document.addEventListener('keydown', event => {
@@ -4183,42 +4677,6 @@ root.addEventListener('change', event => {
         }).catch(err => setStatus(err.message || '保存失败'));
         return;
     }
-    const workflowCheck = event.target.closest?.('[data-workflow-check]');
-    if(workflowCheck){
-        if(!workflowManageMode) return;
-        if(workflowCheck.checked) {
-            selectedWorkflowIds.add(workflowCheck.dataset.workflowCheck);
-            selectedWorkflowId = workflowCheck.dataset.workflowCheck;
-        } else selectedWorkflowIds.delete(workflowCheck.dataset.workflowCheck);
-        render();
-    }
-    const promptCheck = event.target.closest?.('[data-prompt-check]');
-    if(promptCheck){
-        if(!promptManageMode) return;
-        if(promptCheck.checked) {
-            selectedPromptIds.add(promptCheck.dataset.promptCheck);
-            selectedPromptId = promptCheck.dataset.promptCheck;
-        } else selectedPromptIds.delete(promptCheck.dataset.promptCheck);
-        render();
-    }
-    const localCheck = event.target.closest?.('[data-local-check]');
-    if(localCheck){
-        if(!localManageMode) return;
-        if(localCheck.checked) {
-            selectedLocalIds.add(localCheck.dataset.localCheck);
-            selectedLocalId = localCheck.dataset.localCheck;
-        } else selectedLocalIds.delete(localCheck.dataset.localCheck);
-        render();
-    }
-    const canvasAssetCheck = event.target.closest?.('[data-canvas-asset-check]');
-    if(canvasAssetCheck){
-        if(!canvasAssetManageMode) return;
-        if(canvasAssetCheck.checked) {
-            selectedCanvasAssetIds.add(canvasAssetCheck.dataset.canvasAssetCheck);
-            selectedCanvasAssetId = canvasAssetCheck.dataset.canvasAssetCheck;
-        } else selectedCanvasAssetIds.delete(canvasAssetCheck.dataset.canvasAssetCheck);
-        refreshCanvasAssetSelectionOnly();
-    }
     if(event.target?.id === 'canvasAssetSort'){
         canvasAssetSort = event.target.value || 'canvas_asc';
         selectedCanvasAssetId = '';
@@ -4245,6 +4703,18 @@ root.addEventListener('change', event => {
     if(avatarProvider){
         avatarRegisterProvider = avatarProvider.value || '';
         render();
+    }
+});
+document.addEventListener('change', event => {
+    if(!event.target?.closest?.('#storageSettingsOverlay')) return;
+    if(event.target?.id === 'prefCaptionProvider'){
+        localCaptionProvider = event.target.value || '';
+        localCaptionModel = '';
+        normalizeLocalCaptionSettings();
+        renderStorageSettingsModal();
+    }
+    if(event.target?.id === 'prefCaptionModel'){
+        localCaptionModel = event.target.value || '';
     }
 });
 root.addEventListener('dragover', event => {
@@ -4287,6 +4757,7 @@ document.querySelectorAll('[data-tab]').forEach(btn => {
     });
 });
 refreshBtn?.addEventListener('click', () => loadAll().catch(err => setStatus(err.message || '加载失败')));
+storageSettingsBtn?.addEventListener('click', () => openStorageSettings().catch(err => setStatus(err.message || '打开偏好设置失败')));
 window.addEventListener('message', event => {
     if(event.data?.type === 'studio-theme') window.StudioTheme?.apply?.(event.data.theme);
 });

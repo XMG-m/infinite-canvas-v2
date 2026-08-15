@@ -1,34 +1,14 @@
 {
-  "version": "2026.06.12",
-  "updated_at": "2026-06-15T17:55:27+08:00",
+  "version": "2026.08.04",
+  "updated_at": "2026-08-04T23:32:36+08:00",
   "items": [
     {
-      "type": "update",
-      "text": "重构 Photoshop 插件整体界面"
-    },
-    {
-      "type": "improve",
-      "text": "优化资产、生成、Agent 面板布局"
-    },
-    {
-      "type": "fix",
-      "text": "修复 ComfyUI 生成阻塞其他任务"
-    },
-    {
-      "type": "fix",
-      "text": "修复 RunningHub 参数必填校验"
-    },
-    {
-      "type": "fix",
-      "text": "修复视频结果播放和下载失败"
-    },
-    {
       "type": "feature",
-      "text": "GPT 生图尺寸默认支持自动"
-    },
-    {
-      "type": "fix",
-      "text": "修复多行提示词换行截断"
+      "text": "
+重要更新：
+1. 适配本地ComfyUI调用MiniMax H3，更新后需要手动下载一下workflow文件夹的相关工作流。
+2. 适配RunningHub调用MiniMax H3，由于现在国内站很多工作流不支持调用了，推荐大家在API设置中注册国际站。
+"
     }
   ]
 }
