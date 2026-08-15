@@ -13,6 +13,8 @@ name: Build and Push Docker image to ghcr.io
 #
 # 飞牛 Container Station 拉取命令：
 #   docker pull ghcr.io/xmg-m/infinite-canvas-v2:latest
+#
+# 注意：只构建 linux/amd64（飞牛 ARM64 通过 qemu 模拟兼容）
 
 on:
   push:
@@ -21,11 +23,6 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Custom tag (e.g. v1.0.0, dev, test)'
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -40,6 +37,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          platforms: linux/amd64
 
       - name: Log in to ghcr.io
         uses: docker/login-action@v3
@@ -60,15 +59,13 @@ jobs:
             type=sha,prefix=,format=short
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-          flavor: |
-            latest=auto
 
       - name: Build and push
         uses: docker/build-push-action@v5
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
