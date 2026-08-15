@@ -25,6 +25,7 @@ get-pip.py
 # Docs (keep README)
 *.md
 !README.md
+!README_DOCKER.md
 
 # License
 LICENSE

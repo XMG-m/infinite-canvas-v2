@@ -8,6 +8,7 @@ tools/
 # Docs
 *.md
 !README.md
+!README_DOCKER.md
 *.txt
 !requirements.txt
 LICENSE
