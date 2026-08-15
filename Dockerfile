@@ -6,6 +6,18 @@
 # - 加 curl（健康检查用）
 # - 创建 data/ output/ assets/ 目录（运行时数据 + 持久化卷）
 # - 保留原作者 PORT=4000
+#
+# === 镜像加速（国内拉 python:3.12-slim 慢时使用）===
+# 默认使用 DockerHub 官方源。如果拉镜像慢，把 FROM 改成下面任意一个：
+#   FROM docker.1ms.run/library/python:3.12-slim
+#   FROM docker.m.daocloud.io/library/python:3.12-slim
+#   FROM dockerpull.com/library/python:3.12-slim
+#   FROM docker.mirrors.tuna.tsinghua.edu.cn/library/python:3.12-slim
+#   FROM docker.m.daocloud.io/library/python:3.12-slim
+#   FROM mirror.ghproxy.com/docker.io/library/python:3.12-slim
+#   FROM hub-mirror.c.163.com/library/python:3.12-slim
+#   FROM docker.mirrors.ustc.edu.cn/library/python:3.12-slim
+# 飞牛用户：推荐 docker.1ms.run 或 docker.m.daocloud.io
 
 FROM python:3.12-slim
 
@@ -33,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 复制依赖文件
 COPY requirements.txt .
 
-# 安装 Python 依赖
+# 安装 Python 依赖（国内 pip 加速：可加 -i https://pypi.tuna.tsinghua.edu.cn/simple）
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码
