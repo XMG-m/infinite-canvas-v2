@@ -19034,5 +19034,8 @@ if __name__ == "__main__":
     # 关闭服务端协议级 WebSocket ping：部分客户端（如 PS UXP 面板）不会自动回 pong，
     # 默认 20s ping/20s 超时会把这些连接每隔一会儿就踢掉造成"频繁断连"。
     # 客户端有自己的应用层心跳 + 断线重连兜底，这里禁用协议 ping 更稳。
-    uvicorn.run(app, host="0.0.0.0", port=3000,
+    # 端口优先级：环境变量 PORT > 环境变量 HTTP_PORT > 硬编码默认 3000
+    # Docker 部署时通过 ENV PORT=4000 覆盖。
+    _port = int(os.environ.get("PORT") or os.environ.get("HTTP_PORT") or 3000)
+    uvicorn.run(app, host="0.0.0.0", port=_port,
                 ws_ping_interval=None, ws_ping_timeout=None)
